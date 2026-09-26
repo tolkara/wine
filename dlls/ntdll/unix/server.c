@@ -1308,7 +1308,11 @@ static const char *init_server_dir( dev_t dev, ino_t ino )
 #ifdef __ANDROID__  /* there's no /tmp dir on Android */
     asprintf( &dir, "%s/.wineserver/server-%llx-%llx", config_dir, (unsigned long long)dev, (unsigned long long)ino );
 #else
-    asprintf( &dir, "/tmp/.wine-%u/server-%llx-%llx", getuid(), (unsigned long long)dev, (unsigned long long)ino );
+    /* nor a writable one where the server runs in this process (an iPadOS app) */
+    if (single_process)
+        asprintf( &dir, "%s/.wineserver/server-%llx-%llx", config_dir, (unsigned long long)dev, (unsigned long long)ino );
+    else
+        asprintf( &dir, "/tmp/.wine-%u/server-%llx-%llx", getuid(), (unsigned long long)dev, (unsigned long long)ino );
 #endif
     return dir;
 }
@@ -1473,6 +1477,7 @@ static int server_connect(void)
 #include <mach/mach.h>
 #include <mach/mach_error.h>
 #include <servers/bootstrap.h>
+#include <dlfcn.h>
 
 extern NTSTATUS apple_spawn_main_thread(void);
 static mach_port_t wineserver_port; /* port to send mach messages to wineserver */
@@ -1527,7 +1532,7 @@ static void init_wineserver_port(void)
     mach_port_t bootstrap_port;
     kern_return_t kret;
 
-    if (task_get_bootstrap_port(mach_task_self(), &bootstrap_port) != KERN_SUCCESS) return;
+    if (!single_process && task_get_bootstrap_port(mach_task_self(), &bootstrap_port) != KERN_SUCCESS) return;
 
     if (!server_dir)
     {
@@ -1535,11 +1540,21 @@ static void init_wineserver_port(void)
         stat( config_dir, &st );
         server_dir = init_server_dir( st.st_dev, st.st_ino );
     }
+    if (single_process)
+    {
+        /* the server is in this task and shares its port names; no service name is registered */
+        mach_port_t (*get_port)(void) = server_library ? dlsym( server_library, "__wine_server_thread_mach_port" ) : NULL;
+
+        if (!get_port || !MACH_PORT_VALID( wineserver_port = get_port() ))
+            fatal_error( "cannot find the port of the server thread\n" );
+    }
+    else
+    {
     kret = bootstrap_look_up(bootstrap_port, server_dir, &wineserver_port);
     if (kret != KERN_SUCCESS)
         fatal_error( "cannot find the server port: 0x%08x\n", kret );
-
     mach_port_deallocate(mach_task_self(), bootstrap_port);
+    }
 
     if (mach_port_allocate( mach_task_self(), MACH_PORT_RIGHT_RECEIVE, &message_port ) != KERN_SUCCESS)
         fatal_error( "Can't allocate port\n" );
