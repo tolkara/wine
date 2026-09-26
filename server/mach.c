@@ -89,13 +89,18 @@ static int is_rosetta( void )
 
 extern kern_return_t bootstrap_register2( mach_port_t bp, name_t service_name, mach_port_t sp, uint64_t flags );
 
+/* the port clients send theirs to, for a client that runs this server in a
+ * thread of its own task and shares its port names */
+DECLSPEC_EXPORT mach_port_t __wine_server_thread_mach_port(void)
+{
+    return server_mach_port;
+}
+
 /* initialize the process control mechanism */
 void init_tracing_mechanism(void)
 {
     mach_port_t bp;
 
-    if (task_get_bootstrap_port( mach_task_self(), &bp ) != KERN_SUCCESS)
-        fatal_error( "Can't find bootstrap port\n" );
     if (mach_port_allocate( mach_task_self(), MACH_PORT_RIGHT_RECEIVE, &server_mach_port ) != KERN_SUCCESS)
         fatal_error( "Can't allocate port\n" );
     if  (mach_port_insert_right( mach_task_self(),
@@ -103,6 +108,12 @@ void init_tracing_mechanism(void)
                                  server_mach_port,
                                  MACH_MSG_TYPE_MAKE_SEND ) != KERN_SUCCESS)
             fatal_error( "Error inserting rights\n" );
+    /* The only client is this task: it takes the port from
+     * __wine_server_thread_mach_port(), and such a host (an iPadOS app)
+     * registers no service names. */
+    if (in_process) return;
+    if (task_get_bootstrap_port( mach_task_self(), &bp ) != KERN_SUCCESS)
+        fatal_error( "Can't find bootstrap port\n" );
     if (bootstrap_register2( bp, server_dir, server_mach_port, 0 ) != KERN_SUCCESS)
         fatal_error( "Can't check in server_mach_port\n" );
     mach_port_deallocate( mach_task_self(), bp );

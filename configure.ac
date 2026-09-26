@@ -3756,7 +3756,7 @@ programs/winedbg/winedbg \
 programs/winefile/winefile \
 programs/winemine/winemine \
 programs/winepath/winepath \
-server/wineserver"
+server/wineserver server/wineserver.so"
 
     case $host_os in
       cygwin*|mingw32*|darwin*|linux-android*) ;;
