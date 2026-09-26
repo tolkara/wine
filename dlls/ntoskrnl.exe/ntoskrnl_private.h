@@ -133,4 +133,9 @@ struct wine_device
      */
     unsigned int level;
 };
+
+#ifdef __x86_64__
+/* the KUSER_SHARED_DATA page as user mode sees it, where ntdll placed it */
+extern const BYTE *wine_user_shared_data;
+#endif
 #endif
