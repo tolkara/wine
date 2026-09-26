@@ -37140,8 +37140,8 @@ static NTSTATUS wow64_ext_glBindBuffersRange( void *args )
     GLsizeiptr *sizes;
     const struct opengl_funcs *funcs = teb->glTable;
     if (!funcs->p_glBindBuffersRange) return STATUS_NOT_IMPLEMENTED;
-    offsets = copy_wow64_ptr32s( params->offsets, params->count );
-    sizes = copy_wow64_ptr32s( params->sizes, params->count );
+    offsets = copy_wow64_intptr32s( params->offsets, params->count );
+    sizes = copy_wow64_intptr32s( params->sizes, params->count );
     funcs->p_glBindBuffersRange( params->target, params->first, params->count, ULongToPtr(params->buffers), offsets, sizes );
     free( offsets );
     free( sizes );
@@ -37654,7 +37654,7 @@ static NTSTATUS wow64_ext_glBindVertexBuffers( void *args )
     GLintptr *offsets;
     const struct opengl_funcs *funcs = teb->glTable;
     if (!funcs->p_glBindVertexBuffers) return STATUS_NOT_IMPLEMENTED;
-    offsets = copy_wow64_ptr32s( params->offsets, params->count );
+    offsets = copy_wow64_intptr32s( params->offsets, params->count );
     funcs->p_glBindVertexBuffers( params->first, params->count, ULongToPtr(params->buffers), offsets, ULongToPtr(params->strides) );
     free( offsets );
     return STATUS_SUCCESS;
@@ -43654,7 +43654,7 @@ static NTSTATUS wow64_ext_glDrawCommandsNV( void *args )
     GLintptr *indirects;
     const struct opengl_funcs *funcs = teb->glTable;
     if (!funcs->p_glDrawCommandsNV) return STATUS_NOT_IMPLEMENTED;
-    indirects = copy_wow64_ptr32s( params->indirects, params->count );
+    indirects = copy_wow64_intptr32s( params->indirects, params->count );
     funcs->p_glDrawCommandsNV( params->primitiveMode, params->buffer, indirects, ULongToPtr(params->sizes), params->count );
     free( indirects );
     return STATUS_SUCCESS;
@@ -43694,7 +43694,7 @@ static NTSTATUS wow64_ext_glDrawCommandsStatesNV( void *args )
     GLintptr *indirects;
     const struct opengl_funcs *funcs = teb->glTable;
     if (!funcs->p_glDrawCommandsStatesNV) return STATUS_NOT_IMPLEMENTED;
-    indirects = copy_wow64_ptr32s( params->indirects, params->count );
+    indirects = copy_wow64_intptr32s( params->indirects, params->count );
     funcs->p_glDrawCommandsStatesNV( params->buffer, indirects, ULongToPtr(params->sizes), ULongToPtr(params->states), ULongToPtr(params->fbos), params->count );
     free( indirects );
     return STATUS_SUCCESS;
@@ -75701,7 +75701,7 @@ static NTSTATUS wow64_ext_glVertexArrayVertexBuffers( void *args )
     GLintptr *offsets;
     const struct opengl_funcs *funcs = teb->glTable;
     if (!funcs->p_glVertexArrayVertexBuffers) return STATUS_NOT_IMPLEMENTED;
-    offsets = copy_wow64_ptr32s( params->offsets, params->count );
+    offsets = copy_wow64_intptr32s( params->offsets, params->count );
     funcs->p_glVertexArrayVertexBuffers( params->vaobj, params->first, params->count, ULongToPtr(params->buffers), offsets, ULongToPtr(params->strides) );
     free( offsets );
     return STATUS_SUCCESS;

@@ -466,8 +466,11 @@ sub generate_unix_thunk($$$$)
                 {
                     $arg_type =~ s/^const //;
                 }
-                $vars .= "    $arg_type$pname;\n";
-                $input_conv .= "    $pname = copy_wow64_ptr32s( params->$pname, params->$pointer_array_count{$_} );\n";
+                my $copy = $arg_type =~ /(sizei|int)ptr/ ? "copy_wow64_intptr32s" : "copy_wow64_ptr32s";
+                $vars .= "    $arg_type$pname;
+";
+                $input_conv .= "    $pname = $copy( params->$pname, params->$pointer_array_count{$_} );
+";
                 $output_conv .= "    free( $pname );\n";
                 $call_args .= " $pname,";
             }
