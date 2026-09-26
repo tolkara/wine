@@ -195,6 +195,16 @@ static struct file_view *arm64ec_view;
 static char *jit_pool_base, *jit_pool_end;  /* MAP_JIT memory for writable and executable views */
 #endif
 
+#ifdef _WIN64
+/* The 32-bit address space of a WoW64 process lives at a 4 GB-aligned host
+ * address on hosts that have nothing below 4 GB: guest address g is host
+ * address wow64_window | g, so truncating a host address gives the guest
+ * one. Requests bounded below 4 GB are moved into the window and everything
+ * else stays out of it; see docs/WINDOWS.md in Tolkara. */
+char *wow64_window = NULL;
+static const size_t wow64_window_size = (size_t)1 << 32;
+#endif
+
 ULONG_PTR user_space_wow_limit = 0;
 struct _KUSER_SHARED_DATA *user_shared_data = (void *)0x7ffe0000;
 
@@ -260,6 +270,7 @@ enum area_state
     AREA_BLOCKED,   /* reserved, but blocked for allocations */
     AREA_ALLOCATED, /* reserved and allocated to a view */
     AREA_JIT,       /* free part of the JIT pool, for writable and executable views only */
+    AREA_WOW,       /* free part of the 32-bit address space window, for requests bounded inside it only */
 };
 
 /* reserved area allocation ranges */
@@ -328,6 +339,15 @@ static inline void *write_address( void *addr )
 static inline BOOL is_jit_pool( const void *addr ) { return FALSE; }
 static inline BOOL is_jit_pool_aliased( const void *addr ) { return FALSE; }
 static inline void *write_address( void *addr ) { return addr; }
+#endif
+
+#ifdef _WIN64
+/* is the range meant for the 32-bit address space window? */
+static inline BOOL is_wow64_window_range( const void *start, const void *end )
+{
+    return wow64_window && (const char *)start >= wow64_window && (const char *)end <= wow64_window + wow64_window_size;
+}
+
 #endif
 
 /* the protection the host accepts for memory at the given address */
@@ -474,7 +494,7 @@ static void set_mem_area_state( void *addr, SIZE_T size, enum area_state state )
 
 static void dump_mem_areas(void)
 {
-    static const char *states[] = { "free", "reserved", "blocked", "allocated", "jit" };
+    static const char *states[] = { "free", "reserved", "blocked", "allocated", "jit", "wow" };
 
     TRACE_(mem_areas)( "%u memory areas:\n", mem_areas_count );
     for (UINT i = 0; i < mem_areas_count - 1; i++)
@@ -648,6 +668,16 @@ static void mem_area_add_view( struct file_view *view )
     set_mem_area_state( base, size, AREA_ALLOCATED );
 }
 
+/* the state a range has when no view uses it */
+static enum area_state free_area_state( const void *base )
+{
+    if (is_jit_pool( base )) return AREA_JIT;
+#ifdef _WIN64
+    if (is_wow64_window_range( base, base )) return AREA_WOW;
+#endif
+    return AREA_RESERVED;
+}
+
 static void mem_area_remove_view( struct file_view *view )
 {
     struct file_view *prev, *next;
@@ -668,7 +698,7 @@ static void mem_area_remove_view( struct file_view *view )
         void *next_base = ROUND_ADDR( next->base, granularity_mask );
         if (next_base < end) end = next_base;
     }
-    if (base < end) set_mem_area_state( base, (char *)end - (char *)base, is_jit_pool( base ) ? AREA_JIT : AREA_RESERVED );
+    if (base < end) set_mem_area_state( base, (char *)end - (char *)base, free_area_state( base ));
 }
 
 static void *anon_mmap_tryfixed( void *start, size_t size, int prot, int flags )
@@ -2127,51 +2157,61 @@ static void *alloc_reserved_area( void *limit_low, void *limit_high, size_t size
 }
 
 
-#ifdef HAVE_JIT_POOL
 /***********************************************************************
- *           map_jit_area
+ *           map_state_area
  *
- * Try to map some space inside the free parts of the JIT pool.
- * virtual_mutex must be held by caller.
+ * Try to map some space inside areas of the given state, which are set
+ * aside for one kind of request: the JIT pool, or the 32-bit address space
+ * window. virtual_mutex must be held by caller.
  */
-static void *map_jit_area( size_t size, int top_down, int unix_prot, size_t align_mask )
+static void *map_state_area( void *limit_low, void *limit_high, size_t size, int top_down,
+                             int unix_prot, size_t align_mask, enum area_state state )
 {
-    void *start, *end, *ptr = NULL;
-    void *limit_low = (void *)ROUND_SIZE( 0, jit_pool_base, align_mask );
-    void *limit_high = jit_pool_end;
+    char *start, *end, *ptr = NULL;
     unsigned int area;
 
+    limit_low = (void *)ROUND_SIZE( 0, limit_low, align_mask );
+    limit_high = ROUND_ADDR( limit_high, host_page_mask );
     if (limit_low >= limit_high) return NULL;
+
     if (top_down)
     {
-        end = limit_high;
-        for (area = find_mem_area( (char *)end - 1 ); end > limit_low; end = mem_area_end( --area ))
+        for (area = find_mem_area( (char *)limit_high - 1 ); ; area--)
         {
-            end = min( end, mem_area_end( area ));
-            if (mem_area_state( area ) != AREA_JIT) continue;
-            start = ROUND_ADDR( (char *)max( limit_low, mem_area_base( area )) + align_mask, align_mask );
-            if (start >= end || (char *)end - (char *)start < size) continue;
-            ptr = ROUND_ADDR( (char *)end - size, align_mask );
-            break;
+            end = min( (char *)limit_high, (char *)mem_area_end( area ));
+            if (end <= (char *)limit_low) break;
+            if (mem_area_state( area ) == state)
+            {
+                start = max( (char *)limit_low, (char *)mem_area_base( area ));
+                start = ROUND_ADDR( start + align_mask, align_mask );
+                if (start < end && end - start >= size)
+                {
+                    ptr = ROUND_ADDR( end - size, align_mask );
+                    break;
+                }
+            }
+            if (!area) break;
         }
     }
     else
     {
-        start = limit_low;
-        for (area = find_mem_area( start ); start < limit_high; start = mem_area_base( ++area ))
+        for (area = find_mem_area( limit_low ); ; area++)
         {
-            if (mem_area_state( area ) != AREA_JIT) continue;
-            start = ROUND_ADDR( (char *)start + align_mask, align_mask );
-            end = min( limit_high, mem_area_end( area ));
-            if (start >= end || (char *)end - (char *)start < size) continue;
-            ptr = start;
-            break;
+            start = max( (char *)limit_low, (char *)mem_area_base( area ));
+            if (start >= (char *)limit_high) break;
+            if (mem_area_state( area ) != state) continue;
+            start = ROUND_ADDR( start + align_mask, align_mask );
+            end = min( (char *)limit_high, (char *)mem_area_end( area ));
+            if (start < end && end - start >= size)
+            {
+                ptr = start;
+                break;
+            }
         }
     }
     if (ptr && anon_mmap_fixed( ptr, size, unix_prot, 0 ) != ptr) ptr = NULL;
     return ptr;
 }
-#endif
 
 
 /***********************************************************************
@@ -2242,6 +2282,8 @@ static NTSTATUS map_view( struct file_view **view_ret, void *base, size_t size,
     void *ptr;
     int unix_prot = get_unix_prot( vprot );
     NTSTATUS status;
+    BOOL wow_request = FALSE;  /* a request for the 32-bit address space window */
+    ULONG_PTR wow_top_down_offset = 0;
 
     if (!align_mask) align_mask = granularity_mask;
     assert( align_mask >= granularity_mask );
@@ -2271,6 +2313,22 @@ static NTSTATUS map_view( struct file_view **view_ret, void *base, size_t size,
         return STATUS_SUCCESS;
     }
 
+#ifdef _WIN64
+    if (wow64_window)
+    {
+        /* Nothing below 4 GB exists on this host: an address there means the
+         * 32-bit address space, which is at the window. */
+        if (base && (ULONG_PTR)base < limit_4g) base = (char *)base + (ULONG_PTR)wow64_window;
+        if (limit_high && limit_high < limit_4g)
+        {
+            if (limit_low >= limit_4g) limit_low = 0x10000;  /* a clamp to the host floor, keep the DOS area free instead */
+            wow_top_down_offset = (top_down && limit_high == user_space_wow_limit) ? top_down_wow_offset : 0;
+            limit_low += (ULONG_PTR)wow64_window;
+            limit_high += (ULONG_PTR)wow64_window;
+            wow_request = TRUE;
+        }
+    }
+#endif
     if (limit_high && limit_low >= limit_high) return STATUS_INVALID_PARAMETER;
 
     if (use_kernel_writewatch && vprot & VPROT_WRITEWATCH)
@@ -2298,10 +2356,22 @@ static NTSTATUS map_view( struct file_view **view_ret, void *base, size_t size,
         if (limit_high && (void *)limit_high < end) end = (char *)limit_high + 1;
         if (top_down && limit_high == user_space_wow_limit) end = (char *)end - top_down_wow_offset;
 
+#ifdef _WIN64
+        if (wow_request)
+        {
+            /* the window is one area of its own; nothing else is tried */
+            end = (char *)end - wow_top_down_offset;
+            if (!(ptr = map_state_area( start, end, host_size, top_down, unix_prot, align_mask, AREA_WOW )))
+                return STATUS_NO_MEMORY;
+            TRACE( "got mem in the 32-bit window %p-%p\n", ptr, (char *)ptr + size );
+            goto done;
+        }
+#endif
+
 #ifdef HAVE_JIT_POOL
         if (vprot & VPROT_JIT)
         {
-            if ((ptr = map_jit_area( host_size, top_down, unix_prot, align_mask )))
+            if ((ptr = map_state_area( jit_pool_base, jit_pool_end, host_size, top_down, unix_prot, align_mask, AREA_JIT )))
             {
                 TRACE( "got mem in JIT pool %p-%p\n", ptr, (char *)ptr + size );
                 goto done;
@@ -2334,7 +2404,7 @@ static NTSTATUS map_view( struct file_view **view_ret, void *base, size_t size,
             TRACE( "got mem with anon mmap %p-%p\n", ptr, (char *)ptr + size );
         }
     }
-#ifdef HAVE_JIT_POOL
+#if defined(HAVE_JIT_POOL) || defined(_WIN64)
 done:
 #endif
     status = create_view( view_ret, ptr, size, vprot );
@@ -3818,6 +3888,39 @@ int virtual_handle_jit_fault( struct thread_data *data, ULONG_PTR err, void *add
 #endif
 
 
+#ifdef _WIN64
+/***********************************************************************
+ *           wow64_window_init
+ *
+ * Reserve the 4 GB-aligned window that holds the 32-bit address space on a
+ * host that has nothing below 4 GB: the first one that is free. It is a
+ * state of its own in the area table, so only requests bounded inside it are
+ * placed there. Every 64-bit process reserves it, before the process is
+ * known to be WoW64.
+ */
+static void wow64_window_init(void)
+{
+    char *start, *limit = min( (char *)host_addr_space_limit, (char *)user_space_limit );
+    unsigned int i;
+
+    if (address_space_start < (void *)limit_4g) return;  /* the 32-bit address space itself exists */
+
+    start = ROUND_ADDR( (char *)address_space_start + wow64_window_size - 1, wow64_window_size - 1 );
+    for (i = 0; i < 4096 && start + wow64_window_size <= limit; i++, start += wow64_window_size)
+    {
+        if (anon_mmap_tryfixed( start, wow64_window_size, PROT_NONE, MAP_NORESERVE ) == MAP_FAILED) continue;
+        wow64_window = start;
+        set_mem_area_state( start, wow64_window_size, AREA_WOW );
+        /* the lowest 64k of the 32-bit address space stay free, as on Windows */
+        set_mem_area_state( start, 0x10000, AREA_BLOCKED );
+        TRACE( "32-bit address space window at %p-%p\n", wow64_window, wow64_window + wow64_window_size );
+        return;
+    }
+    ERR( "no room for the 32-bit address space window; 32-bit programs will not run\n" );
+}
+#endif
+
+
 /***********************************************************************
  *           virtual_init
  */
@@ -3867,6 +3970,10 @@ void virtual_init(void)
 
     mem_areas = anon_mmap_alloc( mem_areas_size * sizeof(*mem_areas), PROT_READ | PROT_WRITE );
     memcpy( mem_areas, initial_mem_areas, mem_areas_count * sizeof(*mem_areas) );
+
+#ifdef _WIN64
+    wow64_window_init();  /* before the holes around it are reserved for everything else */
+#endif
 
     if (preload_info) for (int i = 0; preload_info[i].size; i++)
     {
@@ -4250,9 +4357,22 @@ static void set_large_address_space(void)
         /* reserve the DOS area, and make it accessible (except the low 64K)
          * to hide bugs in broken apps like Excel 2003 */
         char *end, *start = address_space_start;  /* low 64K */
+#ifdef _WIN64
+        if (wow64_window)
+        {
+            /* the DOS area of the window; the 64-bit floor stays where it is */
+            start = wow64_window + 0x10000;
+            end = min( wow64_window + 0x110000, (char *)main_module );
+            if (end > start && !map_fixed_area( start, end - start, PROT_READ | PROT_WRITE ))
+                set_mem_area_state( start, ROUND_SIZE( 0, end - start, granularity_mask ), AREA_BLOCKED );
+        }
+        else
+#endif
+        {
         address_space_start = (void *)0x110000;
         end = min( address_space_start, main_module );
         if (end > start) map_fixed_area( start, end - start, PROT_READ | PROT_WRITE );
+        }
     }
 
     if (is_win64)
@@ -4261,12 +4381,12 @@ static void set_large_address_space(void)
         {
             user_space_wow_limit = limit_4g - 1;
             /* block a bit of top memory: some apps break if the entire high 2G is available */
-            set_mem_area_state( (void *)0xfffe0000, 0x20000, AREA_BLOCKED );
+            set_mem_area_state( (void *)((ULONG_PTR)wow64_window + 0xfffe0000), 0x20000, AREA_BLOCKED );
         }
         else
         {
             user_space_wow_limit = limit_2g - 1;
-            set_mem_area_state( (void *)0x7fff0000, 0x10000, AREA_BLOCKED );
+            set_mem_area_state( (void *)((ULONG_PTR)wow64_window + 0x7fff0000), 0x10000, AREA_BLOCKED );
         }
     }
     else if (!(main_image_info.ImageCharacteristics & IMAGE_FILE_LARGE_ADDRESS_AWARE))
@@ -4363,12 +4483,9 @@ struct thread_data *virtual_alloc_first_thread_data(void)
          * macOS task starts at 4 GB). Put the page where it can go; the PE
          * side asks for the address instead of assuming it. */
         status = map_view( &view, NULL, page_size, 0, VPROT_READ | VPROT_COMMITTED, 0, 0, 0 );
-        if (!status)
-        {
-            user_shared_data = view->base;
-            WARN( "user shared data relocated to %p\n", user_shared_data );
-        }
+        if (!status) WARN( "user shared data relocated to %p\n", view->base );
     }
+    if (!status) user_shared_data = view->base;  /* in the 32-bit window, or relocated */
     if (status)
     {
         ERR( "wine: failed to map the shared user data: %08x\n", status );
@@ -4711,7 +4828,7 @@ NTSTATUS virtual_clear_tls_index( ULONG index )
             if (wow_teb)
             {
                 if (wow_teb->TlsExpansionSlots)
-                    ((ULONG *)ULongToPtr( wow_teb->TlsExpansionSlots ))[index] = 0;
+                    ((ULONG *)wow64_ptr( wow_teb->TlsExpansionSlots ))[index] = 0;
             }
             else
 #endif

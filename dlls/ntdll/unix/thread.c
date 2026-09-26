@@ -1182,7 +1182,7 @@ void *get_cpu_area( struct thread_data *data, USHORT machine )
 #ifdef _WIN64
     cpu = data->teb->TlsSlots[WOW64_TLS_CPURESERVED];
 #else
-    cpu = ULongToPtr( get_teb64(data->teb)->TlsSlots[WOW64_TLS_CPURESERVED] );
+    cpu = wow64_ptr( get_teb64(data->teb)->TlsSlots[WOW64_TLS_CPURESERVED] );
 #endif
     if (cpu->Machine != machine) return NULL;
     switch (cpu->Machine)
