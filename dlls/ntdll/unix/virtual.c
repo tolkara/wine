@@ -2591,6 +2591,15 @@ static NTSTATUS map_pe_header( void *ptr, size_t size, size_t map_size, int fd, 
 static void *get_host_addr_space_limit(void)
 {
 #ifdef __APPLE__
+    /* the kernel says where this task's map ends; it can be far below the
+     * architecture's limit (an iPad's map is tens of GB) */
+    task_vm_info_data_t info;
+    mach_msg_type_number_t count = TASK_VM_INFO_COUNT;
+    kern_return_t ret = task_info( mach_task_self(), TASK_VM_INFO, (task_info_t)&info, &count );
+
+    TRACE( "task_info %#x min_address %#llx max_address %#llx\n", ret,
+           (unsigned long long)info.min_address, (unsigned long long)info.max_address );
+    if (!ret && info.max_address) return (void *)((UINT_PTR)info.max_address & ~granularity_mask);
     /* See MACH_VM_MAX_ADDRESS_RAW in xnu osfmk/mach/arm/vm_param.h */
     return (void *)0x7ffffe000000;
 #elif defined _WIN64
@@ -3503,6 +3512,29 @@ void virtual_init(void)
     host_addr_space_limit = get_host_addr_space_limit();
     TRACE( "host addr space limit: %p\n", host_addr_space_limit );
 
+#ifdef _WIN64
+    /* a host smaller than Windows' 128 TB bounds the Windows limits too */
+    if (host_addr_space_limit < address_space_limit)
+        address_space_limit = user_space_limit = working_set_limit = host_addr_space_limit;
+#endif
+#if defined(__APPLE__) && defined(__aarch64__)
+    {
+        /* A native arm64 task whose loader keeps the kernel's 4 GB page zero
+         * has nothing below its floor: start the address space there. */
+        task_vm_info_data_t info;
+        mach_msg_type_number_t count = TASK_VM_INFO_COUNT;
+
+        if (!task_info( mach_task_self(), TASK_VM_INFO, (task_info_t)&info, &count ) &&
+            info.min_address >= limit_4g)
+        {
+            address_space_start = (void *)ROUND_SIZE( 0, info.min_address, granularity_mask );
+            low_range.start = address_space_start;
+            low_range.end = max( (char *)low_range.end, (char *)low_range.start + limit_4g );
+            TRACE( "address space starts at %p\n", address_space_start );
+        }
+    }
+#endif
+
     mem_areas = anon_mmap_alloc( mem_areas_size * sizeof(*mem_areas), PROT_READ | PROT_WRITE );
     memcpy( mem_areas, initial_mem_areas, mem_areas_count * sizeof(*mem_areas) );
 
@@ -3992,6 +4024,18 @@ struct thread_data *virtual_alloc_first_thread_data(void)
 
     /* reserve space for shared user data */
     status = map_view( &view, user_shared_data, page_size, 0, VPROT_READ | VPROT_COMMITTED, 0, 0, 0 );
+    if (status && (char *)user_shared_data < (char *)address_space_start)
+    {
+        /* The host has no memory at the Windows address (a native arm64
+         * macOS task starts at 4 GB). Put the page where it can go; the PE
+         * side asks for the address instead of assuming it. */
+        status = map_view( &view, NULL, page_size, 0, VPROT_READ | VPROT_COMMITTED, 0, 0, 0 );
+        if (!status)
+        {
+            user_shared_data = view->base;
+            WARN( "user shared data relocated to %p\n", user_shared_data );
+        }
+    }
     if (status)
     {
         ERR( "wine: failed to map the shared user data: %08x\n", status );
