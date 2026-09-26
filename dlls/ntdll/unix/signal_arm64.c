@@ -50,7 +50,7 @@
 #ifdef HAVE_SYS_UCONTEXT_H
 # include <sys/ucontext.h>
 #endif
-#ifdef __APPLE__
+#ifdef WINE_CUSTOM_X18_ABI  /* not on iOS: see TEB_TSD_OFFSET */
 # include <os/arch/arm64.h>
 #endif
 
@@ -187,6 +187,21 @@ C_ASSERT( sizeof(struct callback_stack_layout) == 0x30 );
 
 #define RESTORE_FLAGS_EMULATION  0x00010000
 
+#ifdef __APPLE__
+/* The kernel does not preserve x18 across context switches or signal returns,
+ * and the custom x18 ABI mode that upstream switches on is not offered on
+ * iOS, so nothing here may rely on x18, not even between two instructions.
+ * The TEB is kept in pthread TSD slot 767 (0x17f8 from TPIDRRO_EL0; see
+ * init_syscall_frame); PE code reads it from there (winnt.h NtCurrentTeb) and
+ * the dispatchers load it from there into a register they own. */
+#define TEB_TSD_OFFSET 0x17f8
+#define __ASM_LOAD_SYSCALL_FRAME_X10 "mrs x10, tpidrro_el0\n\tldr x10, [x10, #0x17f8]\n\tldr x10, [x10, #0x378]\n\t"
+#define __ASM_LOAD_TEB_X24 "mrs x24, tpidrro_el0\n\tldr x24, [x24, #0x17f8]\n\t"
+#else
+#define __ASM_LOAD_SYSCALL_FRAME_X10 "ldr x10, [x18, #0x378]\n\t"
+#define __ASM_LOAD_TEB_X24 "mov x24, x18\n\t"
+#endif
+
 struct syscall_frame
 {
     ULONG64               x[29];          /* 000 */
@@ -313,7 +328,7 @@ static void restore_fpu( const CONTEXT *context, ucontext_t *sigcontext )
  */
 static inline struct thread_data *init_handler( ucontext_t *sigcontext )
 {
-#ifdef __APPLE__
+#ifdef WINE_CUSTOM_X18_ABI  /* not on iOS: see TEB_TSD_OFFSET */
     /* If enabled, disable the custom x18 ABI and set the low bit of uc_link for later reference. */
     if (os_custom_x18_abi_enabled())
     {
@@ -330,7 +345,7 @@ static inline struct thread_data *init_handler( ucontext_t *sigcontext )
  */
 static inline void leave_handler( struct thread_data *data, ucontext_t *sigcontext )
 {
-#ifdef __APPLE__
+#ifdef WINE_CUSTOM_X18_ABI  /* not on iOS: see TEB_TSD_OFFSET */
     if (!is_inside_signal_stack( data, (void *)SP_sig(sigcontext )) &&
         !is_inside_syscall( data, SP_sig(sigcontext )))
     {
@@ -998,7 +1013,7 @@ __ASM_GLOBAL_FUNC( call_user_mode_callback,
                    "stp d12, d13, [x29, #0x80]\n\t"
                    "stp d14, d15, [x29, #0x90]\n\t"
                    "stp x1, x2, [x29, #0xa0]\n\t" /* ret_ptr, ret_len */
-#ifdef __APPLE__
+#ifdef WINE_CUSTOM_X18_ABI  /* not on iOS: see TEB_TSD_OFFSET */
                    "mov x20, x0\n\t"
                    "mov x21, x3\n\t"
                    "mov x22, x4\n\t"
@@ -1012,21 +1027,21 @@ __ASM_GLOBAL_FUNC( call_user_mode_callback,
                    "mrs x1, fpcr\n\t"
                    "mrs x2, fpsr\n\t"
                    "bfi x1, x2, #0, #32\n\t"
-                   "ldr x2, [x18]\n\t"            /* teb->Tib.ExceptionList */
+                   "ldr x2, [x4]\n\t"             /* teb->Tib.ExceptionList */
                    "stp x1, x2, [x29, #0xb0]\n\t"
 
-                   "ldr x7, [x18, #0x378]\n\t"    /* thread_data->syscall_frame */
+                   "ldr x7, [x4, #0x378]\n\t"     /* thread_data->syscall_frame */
                    "sub x1, sp, #0x330\n\t"       /* sizeof(struct syscall_frame) */
-                   "str x1, [x18, #0x378]\n\t"    /* thread_data->syscall_frame */
+                   "str x1, [x4, #0x378]\n\t"     /* thread_data->syscall_frame */
                    "add x8, x29, #0xd0\n\t"
                    "stp x7, x8, [x1, #0x110]\n\t" /* frame->prev_frame,syscall_cfa */
-                   "ldr w11, [x18, #0x380]\n\t"   /* thread_data->syscall_trace */
+                   "ldr w11, [x4, #0x380]\n\t"    /* thread_data->syscall_trace */
                    "cbnz x11, 2f\n\t"
                    /* switch to user stack */
                    "1:mov sp, x0\n\t"             /* user_sp */
                    __ASM_LOCAL_LABEL("call_user_mode_callback_user_stack") ":\n\t"
                    "br x3\n"
-                   "2:\tmov x19, x18\n\t"         /* teb */
+                   "2:\tmov x19, x4\n\t"          /* teb */
                    "mov x20, x0\n\t"              /* user_sp */
                    "mov x21, x3\n\t"              /* func */
                    "mov sp, x1\n\t"
@@ -1728,7 +1743,7 @@ void signal_init_process( TEB *teb )
  */
 void syscall_dispatcher_return_slowpath(void)
 {
-#ifdef __APPLE__
+#ifdef WINE_CUSTOM_X18_ABI  /* not on iOS: see TEB_TSD_OFFSET */
     os_set_custom_x18_abi_enabled( false );
 #endif
     raise( SIGUSR2 );
@@ -1743,6 +1758,15 @@ void init_syscall_frame( LPTHREAD_START_ROUTINE entry, void *arg, TEB *teb )
     struct syscall_frame *frame = get_syscall_frame( data );
     CONTEXT *ctx, context = { CONTEXT_ALL };
     I386_CONTEXT *i386_context;
+
+#ifdef __APPLE__
+    {
+        /* this thread's TEB, where PE code and the dispatchers look for it */
+        void **tsd;
+        __asm__( "mrs %0, tpidrro_el0" : "=r" (tsd) );
+        tsd[TEB_TSD_OFFSET / sizeof(*tsd)] = teb;
+    }
+#endif
     ARM_CONTEXT *arm_context;
 
     context.X0  = (DWORD64)entry;
@@ -1845,7 +1869,7 @@ __ASM_GLOBAL_FUNC( signal_start_thread,
  */
 __ASM_GLOBAL_FUNC( __wine_syscall_dispatcher,
                    "hint 34\n\t" /* bti c */
-                   "ldr x10, [x18, #0x378]\n\t" /* thread_data->syscall_frame */
+                   __ASM_LOAD_SYSCALL_FRAME_X10 /* thread_data->syscall_frame */
                    "stp x18, x19, [x10, #0x90]\n\t"
                    "stp x20, x21, [x10, #0xa0]\n\t"
                    "stp x22, x23, [x10, #0xb0]\n\t"
@@ -1895,9 +1919,9 @@ __ASM_GLOBAL_FUNC( __wine_syscall_dispatcher,
                    __ASM_CFI(".cfi_offset 28, -0x68\n\t")
                    __ASM_LOCAL_LABEL("__wine_syscall_dispatcher_kernel_stack") ":\n\t"
                    "mov x22, sp\n\t"
-                   "mov x24, x18\n\t"
+                   __ASM_LOAD_TEB_X24           /* teb, for the rest of the call */
                    __ASM_CFI_CFA_IS_AT2(x22, 0x98, 0x02) /* frame->syscall_cfa */
-#ifdef __APPLE__
+#ifdef WINE_CUSTOM_X18_ABI  /* not on iOS: see TEB_TSD_OFFSET */
                    "stp x0, x1, [sp, #-0x50]!\n\t"
                    "stp x2, x3, [sp, #0x10]\n\t"
                    "stp x4, x5, [sp, #0x20]\n\t"
@@ -1937,7 +1961,7 @@ __ASM_GLOBAL_FUNC( __wine_syscall_dispatcher,
                    "mov sp, x22\n"
                    __ASM_CFI_CFA_IS_AT2(sp, 0x98, 0x02) /* frame->syscall_cfa */
                    __ASM_LOCAL_LABEL("__wine_syscall_dispatcher_return") ":\n\t"
-#ifdef __APPLE__
+#ifdef WINE_CUSTOM_X18_ABI  /* not on iOS: see TEB_TSD_OFFSET */
                    "mov x21, x0\n\t"
                    "mov x0, #1\n\t"
                    "bl " __ASM_NAME("os_set_custom_x18_abi_enabled") "\n\t"
@@ -2037,7 +2061,7 @@ __ASM_GLOBAL_FUNC( __wine_syscall_dispatcher_return,
  */
 __ASM_GLOBAL_FUNC( __wine_unix_call_dispatcher,
                    "hint 34\n\t" /* bti c */
-                   "ldr x10, [x18, #0x378]\n\t" /* thread_data->syscall_frame */
+                   __ASM_LOAD_SYSCALL_FRAME_X10 /* thread_data->syscall_frame */
                    "stp x18, x19, [x10, #0x90]\n\t"
                    "stp x20, x21, [x10, #0xa0]\n\t"
                    "stp x22, x23, [x10, #0xb0]\n\t"
@@ -2073,7 +2097,7 @@ __ASM_GLOBAL_FUNC( __wine_unix_call_dispatcher,
                    __ASM_CFI_CFA_IS_AT2(x19, 0x98, 0x02) /* frame->syscall_cfa */
                    "ldr x16, [x0, x1, lsl 3]\n\t"
                    "mov x0, x2\n\t"             /* args */
-#ifdef __APPLE__
+#ifdef WINE_CUSTOM_X18_ABI  /* not on iOS: see TEB_TSD_OFFSET */
                    "mov x20, x0\n\t"
                    "mov x21, x16\n\t"
                    "mov x0, xzr\n\t"
@@ -2085,7 +2109,7 @@ __ASM_GLOBAL_FUNC( __wine_unix_call_dispatcher,
                    "ldr w16, [sp, #0x10c]\n\t"  /* frame->restore_flags */
                    "cbnz w16, " __ASM_LOCAL_LABEL("__wine_syscall_dispatcher_return") "\n\t"
                    __ASM_CFI_CFA_IS_AT2(sp, 0x98, 0x02) /* frame->syscall_cfa */
-#ifdef __APPLE__
+#ifdef WINE_CUSTOM_X18_ABI  /* not on iOS: see TEB_TSD_OFFSET */
                    "mov x20, x0\n\t"
                    "mov x0, #1\n\t"
                    "bl " __ASM_NAME("os_set_custom_x18_abi_enabled") "\n\t"
