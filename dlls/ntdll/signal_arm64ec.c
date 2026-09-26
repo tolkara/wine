@@ -2184,6 +2184,9 @@ void WINAPI LdrInitializeThunk( CONTEXT *arm_context, ULONG_PTR unk2, ULONG_PTR 
 {
     struct xcontext context;
 
+    /* the XState setup below reads the user shared data, which may not be at 0x7ffe0000 */
+    WINE_UNIX_CALL( unix_get_user_shared_data, &user_shared_data );
+
     if (!__os_arm64x_check_call)
     {
         __os_arm64x_check_call = arm64x_check_call_early;

@@ -5673,6 +5673,7 @@ static inline PLIST_ENTRY RemoveTailList(PLIST_ENTRY le)
 /* Wine internal functions */
 
 NTSYSAPI NTSTATUS WINAPI __wine_unix_spawnvp( char * const argv[], int wait );
+NTSYSAPI const struct _KUSER_SHARED_DATA * __cdecl __wine_get_user_shared_data(void);
 
 #define RTL_IMAGE_MAX_DOS_HEADER (256u * 1024 * 1024)
 
