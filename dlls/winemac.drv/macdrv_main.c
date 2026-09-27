@@ -45,6 +45,8 @@ bool left_option_is_alt = false;
 bool right_option_is_alt = false;
 bool left_command_is_ctrl = false;
 bool right_command_is_ctrl = false;
+bool left_command_is_ignored = 0;
+bool right_command_is_ignored = 0;
 bool allow_software_rendering = false;
 bool allow_immovable_windows = true;
 bool use_confinement_cursor_clipping = true;
@@ -325,6 +327,11 @@ static void setup_options(void)
         left_command_is_ctrl = IS_OPTION_TRUE(buffer[0]);
     if (!get_config_key(hkey, appkey, "RightCommandIsCtrl", buffer, sizeof(buffer)))
         right_command_is_ctrl = IS_OPTION_TRUE(buffer[0]);
+
+    if (!get_config_key(hkey, appkey, "LeftCommandIsIgnored", buffer, sizeof(buffer)))
+        left_command_is_ignored = IS_OPTION_TRUE(buffer[0]);
+    if (!get_config_key(hkey, appkey, "RightCommandIsIgnored", buffer, sizeof(buffer)))
+        right_command_is_ignored = IS_OPTION_TRUE(buffer[0]);
 
     if (left_command_is_ctrl && right_command_is_ctrl && !left_option_is_alt && !right_option_is_alt)
         WARN("Both Command keys have been mapped to Control. There is no way to "

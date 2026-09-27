@@ -110,6 +110,8 @@ extern bool left_option_is_alt;
 extern bool right_option_is_alt;
 extern bool left_command_is_ctrl;
 extern bool right_command_is_ctrl;
+extern bool left_command_is_ignored;
+extern bool right_command_is_ignored;
 extern bool allow_immovable_windows;
 extern bool use_confinement_cursor_clipping;
 extern bool cursor_clipping_locks_windows;
