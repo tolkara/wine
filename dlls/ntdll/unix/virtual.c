@@ -3689,6 +3689,7 @@ static unsigned int virtual_map_section( HANDLE handle, PVOID *addr_ptr, ULONG_P
 {
     unsigned int res;
     mem_size_t full_size;
+    SIZE_T server_size = 0;
     ACCESS_MASK access;
     SIZE_T size;
     struct pe_mapping_info *pe_mapping;
@@ -3754,7 +3755,15 @@ static unsigned int virtual_map_section( HANDLE handle, PVOID *addr_ptr, ULONG_P
     if (*size_ptr)
     {
         size = *size_ptr;
-        if (size > full_size - offset.QuadPart) return STATUS_INVALID_VIEW_SIZE;
+        if (size > full_size - offset.QuadPart)
+        {
+            /* A reserved view of a file section may be larger than
+             * the section: its pages become valid as the file grows (LMDB maps
+             * its whole map size this way). The host maps past the end of a
+             * file the same way. */
+            if (!(alloc_type & MEM_RESERVE) || !(sec_flags & (SEC_RESERVE | SEC_FILE))) return STATUS_INVALID_VIEW_SIZE;
+            server_size = ROUND_SIZE( 0, full_size - offset.QuadPart, page_mask );
+        }
     }
     else
     {
@@ -3791,7 +3800,7 @@ static unsigned int virtual_map_section( HANDLE handle, PVOID *addr_ptr, ULONG_P
             req->mapping = wine_server_obj_handle( handle );
             req->access  = access;
             req->base    = wine_server_client_ptr( view->base );
-            req->size    = size;
+            req->size    = server_size ? server_size : size;
             req->start   = offset.QuadPart;
             res = wine_server_call( req );
         }
