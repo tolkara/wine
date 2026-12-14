@@ -289,6 +289,11 @@ static struct alloc_range high_range = { (void *)0x7f000000, (void *)0x7fff0000 
 #endif
 
 
+#ifdef _WIN64
+/* how much more is reserved when the ranges run out of room */
+static size_t reserve_chunk_size = (size_t)1 << 32;
+#endif
+
 static inline BOOL is_beyond_limit( const void *addr, size_t size, const void *limit )
 {
     return (addr >= limit || (const char *)addr + size > (const char *)limit);
@@ -2097,7 +2102,7 @@ static void *alloc_reserved_area( void *limit_low, void *limit_high, size_t size
                                   int unix_prot, size_t align_mask )
 {
 #ifdef _WIN64
-    const size_t reserve_size = limit_4g;
+    const size_t reserve_size = reserve_chunk_size;
     void *ret;
     unsigned int area;
 
@@ -4017,8 +4022,19 @@ void virtual_init(void)
         {
             address_space_start = (void *)ROUND_SIZE( 0, info.min_address, granularity_mask );
             low_range.start = address_space_start;
-            low_range.end = max( (char *)low_range.end, (char *)low_range.start + limit_4g );
-            TRACE( "address space starts at %p\n", address_space_start );
+            if ((UINT_PTR)host_addr_space_limit <= ((UINT_PTR)1 << 40))
+            {
+                /* A host whose whole map ends within the first TB (iPadOS)
+                 * also charges every reservation, PROT_NONE ones included,
+                 * against a budget of a few dozen GB that its own libraries,
+                 * heaps and thread stacks share. Reserve nothing ahead but
+                 * the 32-bit address space window, and little at a time. */
+                reserve_chunk_size = (size_t)1 << 30;
+                low_range.end = low_range.start;
+            }
+            else low_range.end = max( (char *)low_range.end, (char *)low_range.start + limit_4g );
+            TRACE( "address space starts at %p, reserving %p bytes at a time\n",
+                   address_space_start, (void *)reserve_chunk_size );
         }
     }
 #endif
