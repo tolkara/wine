@@ -582,7 +582,12 @@ static void process_sigkill( void *private )
 static void start_sigkill_timer( struct process *process )
 {
     grab_object( process );
-    if (process->unix_pid != -1)
+    /* In embedded mode the client and server share the native host. The
+     * logical Windows process is gone, but the host owns its final shutdown
+     * and may still be flushing data. Never schedule SIGKILL against self. */
+    if (in_process && process->unix_pid == getpid())
+        process_died( process );
+    else if (process->unix_pid != -1)
         process->sigkill_timeout = add_timeout_user( -process->sigkill_delay, process_sigkill, process );
     else
         process_died( process );

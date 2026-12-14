@@ -3029,7 +3029,7 @@ static void apply_arm64x_relocations( char *base, const IMAGE_BASE_RELOCATION *r
     {
         const USHORT *rel = (const USHORT *)(reloc + 1);
         const USHORT *rel_end = (const USHORT *)reloc + reloc->SizeOfBlock / sizeof(USHORT);
-        char *page = base + reloc->VirtualAddress;
+        char *page = write_address( base + reloc->VirtualAddress );
 
         while (rel < rel_end && *rel)
         {
@@ -3528,7 +3528,10 @@ static NTSTATUS map_image_view( struct file_view **view_ret, struct pe_image_inf
     /* Native code runs only from an aliased pool, wherever it lies. The image
      * is relocated there and then, through the alias: relocating it later
      * would make its pages writable, and they would never execute again. */
-    if (jit_pool_write_offset && image_info->machine == IMAGE_FILE_MACHINE_ARM64)
+    if (jit_pool_write_offset &&
+        (image_info->machine == IMAGE_FILE_MACHINE_ARM64 ||
+         image_info->machine == IMAGE_FILE_MACHINE_ARM64EC ||
+         (image_info->machine == IMAGE_FILE_MACHINE_AMD64 && image_info->is_hybrid)))
     {
         status = map_view( view_ret, NULL, size, alloc_type & MEM_TOP_DOWN, vprot | VPROT_JIT,
                            0, 0, granularity_mask );
@@ -5735,7 +5738,8 @@ static NTSTATUS allocate_virtual_memory( void **ret, SIZE_T *size_ptr, ULONG typ
         *size_ptr = size;
     }
     else if (status == STATUS_NO_MEMORY)
-        ERR( "out of memory for allocation, base %p size %08lx\n", base, size );
+        ERR( "out of memory for allocation, base %p size %08lx type %#x protect %#x low %#lx high %#lx align %#lx attributes %#x\n",
+             base, size, type, protect, limit_low, limit_high, align, attributes );
 
     return status;
 }

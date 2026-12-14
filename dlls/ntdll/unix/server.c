@@ -26,6 +26,7 @@
 
 #include <assert.h>
 #include <ctype.h>
+#include <dirent.h>
 #include <errno.h>
 #include <fcntl.h>
 #ifdef HAVE_LWP_H
@@ -1327,6 +1328,7 @@ static int setup_config_dir(void)
 {
     char *p, *dir;
     struct stat st;
+    BOOL init_drives = FALSE;
     int fd_cwd = open( ".", O_RDONLY );
 
     if (chdir( config_dir ) == -1)
@@ -1351,13 +1353,30 @@ static int setup_config_dir(void)
 
     server_dir = init_server_dir( st.st_dev, st.st_ino );
 
-    if (!mkdir( "dosdevices", 0777 ))
+    if (!mkdir( "dosdevices", 0777 )) init_drives = TRUE;
+    else if (errno != EEXIST) fatal_perror( "cannot create %s/dosdevices", config_dir );
+    else if (single_process)
+    {
+        /* Device transfers omit symlinks but may retain their empty directory.
+         * There is no wineboot process here to restore the default mappings.
+         * Preserve any existing custom mappings by repairing only an empty one. */
+        DIR *dir = opendir( "dosdevices" );
+        struct dirent *entry;
+        if (dir)
+        {
+            init_drives = TRUE;
+            while ((entry = readdir( dir )))
+                if (strcmp( entry->d_name, "." ) && strcmp( entry->d_name, ".." ))
+                    init_drives = FALSE;
+            closedir( dir );
+        }
+    }
+    if (init_drives)
     {
         mkdir( "drive_c", 0777 );
         symlink( "../drive_c", "dosdevices/c:" );
         symlink( "/", "dosdevices/z:" );
     }
-    else if (errno != EEXIST) fatal_perror( "cannot create %s/dosdevices", config_dir );
 
     if (fd_cwd == -1) fd_cwd = open( "dosdevices/c:", O_RDONLY );
     fcntl( fd_cwd, F_SETFD, FD_CLOEXEC );

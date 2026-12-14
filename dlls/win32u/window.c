@@ -622,7 +622,11 @@ WND *get_win_ptr( HWND hwnd )
 {
     WND *win;
 
-    if ((win = get_user_handle_ptr( hwnd, NTUSER_OBJ_WINDOW )) == WND_OTHER_PROCESS)
+    win = get_user_handle_ptr( hwnd, NTUSER_OBJ_WINDOW );
+    /* Without explorer, the server creates a desktop owned by this process
+     * but there is no client-side WND for it. Treat that server-only desktop
+     * like the desktop owned by another process, so ancestor walks terminate. */
+    if (win == WND_OTHER_PROCESS || (!win && is_single_process()))
     {
         if (is_desktop_window( hwnd )) win = WND_DESKTOP;
     }

@@ -734,6 +734,7 @@
 @ stdcall -import GetLongPathNameW(wstr ptr long)
 @ stdcall -import GetMachineTypeAttributes(long ptr)
 @ stdcall GetMailslotInfo(long ptr ptr ptr ptr)
+@ stdcall -import GetMachineTypeAttributes(long ptr)
 @ stdcall GetMaximumProcessorCount(long)
 @ stdcall GetMaximumProcessorGroupCount()
 @ stdcall -import GetModuleFileNameA(long ptr long)

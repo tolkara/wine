@@ -162,7 +162,8 @@ static PS_ATTRIBUTE_LIST *ps_attributes_32to64( PS_ATTRIBUTE_LIST **attr, const 
                 UNICODE_STRING path;
 
                 path.Length = ret->Attributes[i].Size;
-                path.Buffer = ret->Attributes[i].ValuePtr;
+                path.Buffer = ULongToPtr( attr32->Attributes[i].Value );
+                ret->Attributes[i].ValuePtr = path.Buffer;
                 InitializeObjectAttributes( &attr, &path, OBJ_CASE_INSENSITIVE, 0, 0 );
                 if (get_file_redirect( &attr ))
                 {
