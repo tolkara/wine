@@ -1116,37 +1116,6 @@ BOOL WINAPI GetProcessInformation( HANDLE process, PROCESS_INFORMATION_CLASS inf
 
 
 /*********************************************************************
- *           GetMachineTypeAttributes   (kernelbase.@)
- */
-HRESULT WINAPI GetMachineTypeAttributes( USHORT machine, MACHINE_ATTRIBUTES *attributes )
-{
-    SYSTEM_SUPPORTED_PROCESSOR_ARCHITECTURES_INFORMATION machines[8];
-    HANDLE process = 0;
-    NTSTATUS status;
-    ULONG i;
-
-    TRACE( "%04x %p\n", machine, attributes );
-
-    status = NtQuerySystemInformationEx( SystemSupportedProcessorArchitectures, &process, sizeof(process),
-                                         machines, sizeof(machines), NULL );
-    if (status) return HRESULT_FROM_NT( status );
-
-    *attributes = 0;
-    for (i = 0; machines[i].Machine; i++)
-    {
-        if (machines[i].Machine != machine) continue;
-        if (machines[i].KernelMode) *attributes |= KernelEnabled;
-        if (machines[i].UserMode) *attributes |= UserEnabled;
-        if (machines[i].WoW64Container) *attributes |= Wow64Container;
-    }
-    /* x86-64 code runs in ARM64EC processes on an ARM64 host, as on Windows 11 */
-    if (machines[0].Machine == IMAGE_FILE_MACHINE_ARM64 && machine == IMAGE_FILE_MACHINE_AMD64)
-        *attributes |= UserEnabled;
-    return S_OK;
-}
-
-
-/*********************************************************************
  *           OpenProcess   (kernelbase.@)
  */
 HANDLE WINAPI DECLSPEC_HOTPATCH OpenProcess( DWORD access, BOOL inherit, DWORD id )
