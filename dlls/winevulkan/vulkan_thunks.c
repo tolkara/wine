@@ -68191,6 +68191,16 @@ static NTSTATUS thunk32_vkGetPhysicalDevicePresentRectanglesKHR(void *args)
 }
 
 #ifdef _WIN64
+/* Tolkara: MoltenVK reports every Apple GPU as integrated. A program that then
+ * puts all its images in host-visible memory cannot create depth images, which
+ * Metal keeps private. WINEVULKANDEVICETYPE=discrete reports a discrete GPU. */
+static int tolkara_discrete_device(void)
+{
+    static int discrete = -1;
+    if (discrete < 0) { const char *env = getenv( "WINEVULKANDEVICETYPE" ); discrete = env && !strcmp( env, "discrete" ); }
+    return discrete;
+}
+
 static NTSTATUS thunk64_vkGetPhysicalDeviceProperties(void *args)
 {
     struct vkGetPhysicalDeviceProperties_params *params = args;
@@ -68198,6 +68208,7 @@ static NTSTATUS thunk64_vkGetPhysicalDeviceProperties(void *args)
     TRACE("%p, %p\n", params->physicalDevice, params->pProperties);
 
     vk_funcs->p_vkGetPhysicalDeviceProperties(params->physicalDevice, params->pProperties);
+    if (tolkara_discrete_device()) params->pProperties->deviceType = VK_PHYSICAL_DEVICE_TYPE_DISCRETE_GPU;
     return STATUS_SUCCESS;
 }
 #endif /* _WIN64 */
@@ -68232,6 +68243,7 @@ static NTSTATUS thunk64_vkGetPhysicalDeviceProperties2(void *args)
     convert_VkPhysicalDeviceProperties2_win64_to_host(ctx, params->pProperties, &pProperties_host);
     vk_funcs->p_vkGetPhysicalDeviceProperties2(params->physicalDevice, &pProperties_host);
     convert_VkPhysicalDeviceProperties2_host_to_win64(&pProperties_host, params->pProperties);
+    if (tolkara_discrete_device()) params->pProperties->properties.deviceType = VK_PHYSICAL_DEVICE_TYPE_DISCRETE_GPU;
     free_conversion_context(ctx);
     return STATUS_SUCCESS;
 }
@@ -68272,6 +68284,7 @@ static NTSTATUS thunk64_vkGetPhysicalDeviceProperties2KHR(void *args)
     convert_VkPhysicalDeviceProperties2_win64_to_host(ctx, params->pProperties, &pProperties_host);
     vk_funcs->p_vkGetPhysicalDeviceProperties2KHR(params->physicalDevice, &pProperties_host);
     convert_VkPhysicalDeviceProperties2_host_to_win64(&pProperties_host, params->pProperties);
+    if (tolkara_discrete_device()) params->pProperties->properties.deviceType = VK_PHYSICAL_DEVICE_TYPE_DISCRETE_GPU;
     free_conversion_context(ctx);
     return STATUS_SUCCESS;
 }

@@ -790,6 +790,34 @@ static VkResult win32u_vkCreateDevice( VkPhysicalDevice client_physical_device, 
     device->extensions = client_device->extensions;
 
     if ((res = convert_device_create_info( physical_device, create_info, &pool, device ))) goto failed;
+    {
+        /* Tolkara: Metal has no geometry shaders, and some programs ask for the
+         * feature without checking for it or using it. With
+         * WINEVULKANNOGEOMETRYSHADER=1 the request is dropped instead of failing
+         * device creation; a pipeline with a geometry stage still fails at the host. */
+        static int drop = -1;
+        if (drop < 0) { const char *env = getenv( "WINEVULKANNOGEOMETRYSHADER" ); drop = env && atoi( env ); }
+        if (drop)
+        {
+            static VkPhysicalDeviceFeatures features_copy;
+            VkDeviceCreateInfo *info = (VkDeviceCreateInfo *)create_info;
+            const VkBaseInStructure *in;
+            if (info->pEnabledFeatures && info->pEnabledFeatures->geometryShader)
+            {
+                features_copy = *info->pEnabledFeatures;
+                features_copy.geometryShader = VK_FALSE;
+                info->pEnabledFeatures = &features_copy;
+                ERR( "dropping the geometryShader request\n" );
+            }
+            for (in = info->pNext; in; in = in->pNext)
+                if (in->sType == VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FEATURES_2 &&
+                    ((VkPhysicalDeviceFeatures2 *)in)->features.geometryShader)
+                {
+                    ((VkPhysicalDeviceFeatures2 *)in)->features.geometryShader = VK_FALSE;
+                    ERR( "dropping the geometryShader request\n" );
+                }
+        }
+    }
     if ((res = instance->p_vkCreateDevice( physical_device->host.physical_device, create_info, NULL /* allocator */, &host_device ))) goto failed;
 
     vulkan_object_init_ptr( &device->obj, (UINT_PTR)host_device, &client_device->obj );
