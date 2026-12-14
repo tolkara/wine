@@ -2270,6 +2270,8 @@ static LRESULT handle_internal_message( HWND hwnd, UINT msg, WPARAM wparam, LPAR
     case WM_WINE_UPDATEWINDOWSTATE:
         update_window_state( hwnd );
         return 0;
+    case WM_WINE_REMOTE_SURFACE:
+        return draw_remote_surface( hwnd, wparam, lparam );
     case WM_WINE_SWAPCHAIN_CREATE:
         return create_opengl_swapchain( hwnd, (HWND)wparam );
     case WM_WINE_SWAPCHAIN_PRESENT:

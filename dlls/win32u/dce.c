@@ -24,7 +24,13 @@
 #endif
 
 #include <assert.h>
+#include <fcntl.h>
 #include <pthread.h>
+#include <sched.h>
+#include <stdio.h>
+#include <sys/mman.h>
+#include <sys/stat.h>
+#include <unistd.h>
 #include "ntstatus.h"
 #include "ntgdi_private.h"
 #include "ntuser_private.h"
@@ -142,6 +148,256 @@ static void create_offscreen_window_surface( HWND hwnd, const RECT *surface_rect
     *window_surface = window_surface_create( &offscreen_window_surface_funcs, hwnd, surface_rect, info, 0 );
 
     if (previous) window_surface_release( previous );
+}
+
+/*******************************************************************
+ * Remote window surface.
+ *
+ * Window surfaces belong to the process that owns the window, so what another process draws
+ * into a window DC used to be lost. Chromium's software compositor draws that way, from its
+ * GPU process into windows its browser process owns. A remote surface collects the drawing,
+ * copies flushed pixels to memory shared with the owner and asks the owner to draw them.
+ */
+
+struct remote_surface_shm
+{
+    LONG lock;      /* spin lock for the fields below and the pixels */
+    UINT width;     /* surface size, the pixels follow the header, 32bpp top-down */
+    UINT height;
+    RECT top_rect;  /* screen rectangle of the top-level window the pixels are relative to */
+    RECT dirty;     /* area the owner has not drawn yet, empty when it is up to date */
+};
+
+#define REMOTE_SURFACE_HEADER_SIZE ((sizeof(struct remote_surface_shm) + 15) & ~15)
+
+struct remote_surface
+{
+    struct window_surface header;
+    struct list entry;              /* entry in remote_surfaces */
+    struct remote_surface_shm *shm;
+    size_t shm_size;
+    UINT serial;                    /* distinguishes successive shared memory objects for a window */
+    DWORD notify_ticks;             /* when the owner was last asked to draw */
+};
+
+static struct list remote_surfaces = LIST_INIT( remote_surfaces );
+static pthread_mutex_t remote_surfaces_lock = PTHREAD_MUTEX_INITIALIZER;
+static UINT remote_surface_serial;
+
+static void remote_surface_shm_name( char *name, size_t size, UINT pid, HWND hwnd, UINT serial )
+{
+    snprintf( name, size, "/wrs.%x.%x.%x", pid, (UINT)(ULONG_PTR)hwnd, serial );
+}
+
+static void remote_surface_shm_lock( struct remote_surface_shm *shm )
+{
+    while (InterlockedCompareExchange( &shm->lock, 1, 0 )) sched_yield();
+}
+
+static void remote_surface_shm_unlock( struct remote_surface_shm *shm )
+{
+    InterlockedExchange( &shm->lock, 0 );
+}
+
+static struct remote_surface *get_remote_surface( struct window_surface *window_surface )
+{
+    return CONTAINING_RECORD( window_surface, struct remote_surface, header );
+}
+
+static void remote_surface_set_clip( struct window_surface *window_surface, const RECT *rects, UINT count )
+{
+}
+
+static BOOL remote_surface_flush( struct window_surface *window_surface, const RECT *rect, const RECT *dirty,
+                                  const BITMAPINFO *color_info, const void *color_bits, BOOL shape_changed,
+                                  const BITMAPINFO *shape_info, const void *shape_bits )
+{
+    struct remote_surface *surface = get_remote_surface( window_surface );
+    struct remote_surface_shm *shm = surface->shm;
+    UINT src_stride = get_dib_stride( color_info->bmiHeader.biWidth, 32 ), dst_stride = shm->width * 4;
+    char *pixels = (char *)shm + REMOTE_SURFACE_HEADER_SIZE;
+    RECT copy = {0, 0, shm->width, shm->height};
+    DWORD now = NtGetTickCount();
+    BOOL notify;
+    int y;
+
+    if (!intersect_rect( &copy, &copy, dirty )) return TRUE;
+
+    remote_surface_shm_lock( shm );
+    for (y = copy.top; y < copy.bottom; y++)
+        memcpy( pixels + y * dst_stride + copy.left * 4,
+                (const char *)color_bits + y * src_stride + copy.left * 4, (copy.right - copy.left) * 4 );
+    notify = IsRectEmpty( &shm->dirty ) || (int)(now - surface->notify_ticks) > 100;
+    union_rect( &shm->dirty, &shm->dirty, &copy );
+    remote_surface_shm_unlock( shm );
+
+    if (notify)
+    {
+        surface->notify_ticks = now;
+        NtUserPostMessage( window_surface->hwnd, WM_WINE_REMOTE_SURFACE, getpid(), surface->serial );
+    }
+    return TRUE;
+}
+
+static void remote_surface_destroy( struct window_surface *window_surface )
+{
+    struct remote_surface *surface = get_remote_surface( window_surface );
+    char name[32];
+
+    remote_surface_shm_name( name, sizeof(name), getpid(), window_surface->hwnd, surface->serial );
+    shm_unlink( name );
+    if (surface->shm) munmap( surface->shm, surface->shm_size );
+}
+
+static const struct window_surface_funcs remote_surface_funcs =
+{
+    remote_surface_set_clip,
+    remote_surface_flush,
+    remote_surface_destroy
+};
+
+/* the surface to draw into a top-level window of another process; top_rect is its screen rectangle */
+static struct window_surface *get_remote_window_surface( HWND hwnd, const RECT *top_rect )
+{
+    char buffer[FIELD_OFFSET( BITMAPINFO, bmiColors[256] )];
+    BITMAPINFO *info = (BITMAPINFO *)buffer;
+    struct remote_surface *surface, *next;
+    struct window_surface *window_surface = NULL;
+    UINT width = top_rect->right - top_rect->left, height = top_rect->bottom - top_rect->top;
+    RECT surface_rect = {0, 0, width, height};
+    char name[32];
+    int fd;
+
+    if (!width || !height) return NULL;
+
+    pthread_mutex_lock( &remote_surfaces_lock );
+    LIST_FOR_EACH_ENTRY_SAFE( surface, next, &remote_surfaces, struct remote_surface, entry )
+    {
+        if (surface->header.hwnd == hwnd && surface->shm->width == width && surface->shm->height == height)
+        {
+            remote_surface_shm_lock( surface->shm );
+            surface->shm->top_rect = *top_rect;
+            remote_surface_shm_unlock( surface->shm );
+            window_surface = &surface->header;
+            window_surface_add_ref( window_surface );
+            goto done;
+        }
+        if (surface->header.hwnd == hwnd || !is_window( surface->header.hwnd ))
+        {
+            list_remove( &surface->entry );
+            register_window_surface( &surface->header, NULL );
+            window_surface_release( &surface->header );
+        }
+    }
+
+    memset( info, 0, sizeof(*info) );
+    info->bmiHeader.biSize        = sizeof(info->bmiHeader);
+    info->bmiHeader.biWidth       = width;
+    info->bmiHeader.biHeight      = -height; /* top-down */
+    info->bmiHeader.biPlanes      = 1;
+    info->bmiHeader.biBitCount    = 32;
+    info->bmiHeader.biSizeImage   = get_dib_image_size( info );
+    info->bmiHeader.biCompression = BI_RGB;
+
+    if (!(window_surface = window_surface_create( sizeof(*surface), &remote_surface_funcs, hwnd, &surface_rect, info, 0 )))
+        goto done;
+    surface = get_remote_surface( window_surface );
+    surface->serial = ++remote_surface_serial;
+    surface->shm_size = REMOTE_SURFACE_HEADER_SIZE + (size_t)width * height * 4;
+
+    remote_surface_shm_name( name, sizeof(name), getpid(), hwnd, surface->serial );
+    if ((fd = shm_open( name, O_RDWR | O_CREAT | O_EXCL, 0600 )) == -1 || ftruncate( fd, surface->shm_size ) ||
+        (surface->shm = mmap( NULL, surface->shm_size, PROT_READ | PROT_WRITE, MAP_SHARED, fd, 0 )) == MAP_FAILED)
+    {
+        WARN( "failed to create shared memory %s for %p\n", name, hwnd );
+        if (fd != -1) close( fd );
+        surface->shm = NULL;
+        window_surface_release( window_surface );
+        window_surface = NULL;
+        goto done;
+    }
+    close( fd );
+    surface->shm->width = width;
+    surface->shm->height = height;
+    surface->shm->top_rect = *top_rect;
+    TRACE( "hwnd %p, surface %p, %ux%u, shared memory %s\n", hwnd, window_surface, width, height, name );
+
+    window_surface_add_ref( window_surface ); /* reference held by remote_surfaces */
+    list_add_tail( &remote_surfaces, &surface->entry );
+    register_window_surface( NULL, window_surface );
+
+done:
+    pthread_mutex_unlock( &remote_surfaces_lock );
+    return window_surface;
+}
+
+static void flush_remote_surfaces(void)
+{
+    struct remote_surface *surface;
+
+    pthread_mutex_lock( &remote_surfaces_lock );
+    LIST_FOR_EACH_ENTRY( surface, &remote_surfaces, struct remote_surface, entry )
+        window_surface_flush( &surface->header );
+    pthread_mutex_unlock( &remote_surfaces_lock );
+}
+
+/* in the process that owns hwnd: draw what process pid flushed into its remote surface */
+LRESULT draw_remote_surface( HWND hwnd, UINT pid, UINT serial )
+{
+    char buffer[FIELD_OFFSET( BITMAPINFO, bmiColors[256] )];
+    BITMAPINFO *info = (BITMAPINFO *)buffer;
+    struct remote_surface_shm *shm;
+    RECT dirty, top_rect, win_rect;
+    UINT width, stride, y;
+    char name[32], *bits = NULL;
+    struct stat st;
+    HDC hdc;
+    int fd;
+
+    remote_surface_shm_name( name, sizeof(name), pid, hwnd, serial );
+    if ((fd = shm_open( name, O_RDWR, 0 )) == -1) return 0;
+    if (fstat( fd, &st ) || st.st_size < REMOTE_SURFACE_HEADER_SIZE ||
+        (shm = mmap( NULL, st.st_size, PROT_READ | PROT_WRITE, MAP_SHARED, fd, 0 )) == MAP_FAILED)
+    {
+        close( fd );
+        return 0;
+    }
+    close( fd );
+
+    remote_surface_shm_lock( shm );
+    dirty = shm->dirty;
+    top_rect = shm->top_rect;
+    SetRectEmpty( &shm->dirty );
+    stride = shm->width * 4;
+    width = dirty.right - dirty.left;
+    if (!IsRectEmpty( &dirty ) && REMOTE_SURFACE_HEADER_SIZE + (size_t)stride * shm->height <= st.st_size &&
+        (bits = malloc( (size_t)width * 4 * (dirty.bottom - dirty.top) )))
+    {
+        const char *pixels = (const char *)shm + REMOTE_SURFACE_HEADER_SIZE;
+        for (y = dirty.top; y < dirty.bottom; y++)
+            memcpy( bits + (y - dirty.top) * width * 4, pixels + y * stride + dirty.left * 4, width * 4 );
+    }
+    remote_surface_shm_unlock( shm );
+    munmap( shm, st.st_size );
+    if (!bits) return 0;
+
+    memset( info, 0, sizeof(*info) );
+    info->bmiHeader.biSize        = sizeof(info->bmiHeader);
+    info->bmiHeader.biWidth       = width;
+    info->bmiHeader.biHeight      = -(dirty.bottom - dirty.top);
+    info->bmiHeader.biPlanes      = 1;
+    info->bmiHeader.biBitCount    = 32;
+    info->bmiHeader.biCompression = BI_RGB;
+
+    if (get_window_rect( hwnd, &win_rect, get_thread_dpi() ) && (hdc = NtUserGetDCEx( hwnd, 0, DCX_CACHE | DCX_WINDOW )))
+    {
+        NtGdiSetDIBitsToDeviceInternal( hdc, dirty.left + top_rect.left - win_rect.left, dirty.top + top_rect.top - win_rect.top,
+                                        width, dirty.bottom - dirty.top, 0, 0, 0, dirty.bottom - dirty.top,
+                                        bits, info, DIB_RGB_COLORS, 0, 0, FALSE, NULL );
+        NtUserReleaseDC( hwnd, hdc );
+    }
+    free( bits );
+    return 0;
 }
 
 struct scaled_surface
@@ -878,6 +1134,8 @@ static void update_visible_region( struct dce *dce )
             if (surface) window_surface_add_ref( surface );
             release_win_ptr( win );
         }
+        else if (win == WND_OTHER_PROCESS)
+            surface = get_remote_window_surface( top_win, &top_rect );
     }
 
     if (surface)
@@ -1270,6 +1528,8 @@ static INT release_dc( HWND hwnd, HDC hdc, BOOL end_paint )
         ret = TRUE;
     }
     user_unlock();
+    /* the owner of a window drawn from here shows it only when it gets the pixels */
+    if (ret && !list_empty( &remote_surfaces )) flush_remote_surfaces();
 
     release_opengl_drawables( &drawables );
     return ret;
