@@ -346,6 +346,16 @@ static inline BOOL is_jit_pool_aliased( const void *addr ) { return FALSE; }
 static inline void *write_address( void *addr ) { return addr; }
 #endif
 
+/***********************************************************************
+ *           ntdll_get_user_shared_data
+ *
+ * The shared data page for the Unix side of every library, see wine/unixlib.h.
+ */
+const struct _KUSER_SHARED_DATA *ntdll_get_user_shared_data(void)
+{
+    return user_shared_data;
+}
+
 #ifdef _WIN64
 /***********************************************************************
  *           ntdll_wow64_ptr

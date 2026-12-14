@@ -58,6 +58,10 @@ NTSYSAPI void ntdll_set_exception_jmp_buf( jmp_buf jmp );
  * 32-bit address space sits at a window (arm64 Darwin, see ntdll's virtual.c).
  * Every ULongToPtr on this side widens a WoW64 pointer, so it goes through here. */
 NTSYSAPI void *ntdll_wow64_ptr( ULONG addr );
+
+/* The KUSER_SHARED_DATA page as the host sees it: 0x7ffe0000, except on a
+ * host that has no memory there (see ntdll's virtual.c). */
+NTSYSAPI const struct _KUSER_SHARED_DATA *ntdll_get_user_shared_data(void);
 #undef ULongToPtr
 #define ULongToPtr(ul) ntdll_wow64_ptr( (ULONG)(ul) )
 
