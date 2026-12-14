@@ -29,6 +29,13 @@
 #include "wine/list.h"
 #include "wine/debug.h"
 
+#if defined(__APPLE__) && defined(__aarch64__)
+/* The kernel refuses memory that is writable and executable at once, except
+ * MAP_JIT memory whose writable and executable sides each thread toggles
+ * between. Such requests are served from a pool of it; see virtual.c. */
+#define HAVE_JIT_POOL 1
+#endif
+
 struct msghdr;
 
 typedef struct
@@ -125,6 +132,9 @@ struct thread_data
     void        *jmp_buf;           /* setjmp buffer for exception handling */
     void        *start;             /* thread entry point */
     void        *param;             /* thread entry point parameter */
+#ifdef HAVE_JIT_POOL
+    int          jit_writable;      /* JIT pool pages are writable, not executable, on this thread */
+#endif
     struct list  entry;             /* entry in TEB list */
     char         debug_info[0x800]; /* debug_info structure */
     char         signal_stack[];    /* signal stack */
@@ -328,6 +338,9 @@ extern NTSTATUS virtual_alloc_thread_stack( INITIAL_TEB *stack, ULONG_PTR limit_
 extern void virtual_map_user_shared_data(void);
 extern void virtual_init_user_shared_data(void);
 extern NTSTATUS virtual_handle_fault( struct thread_data *data, EXCEPTION_RECORD *rec, void *stack );
+#ifdef HAVE_JIT_POOL
+extern int virtual_handle_jit_fault( struct thread_data *data, ULONG_PTR err, void *addr );
+#endif
 extern unsigned int virtual_locked_server_call( void *req_ptr );
 extern ssize_t virtual_locked_read( int fd, void *addr, size_t size );
 extern ssize_t virtual_locked_pread( int fd, void *addr, size_t size, off_t offset );

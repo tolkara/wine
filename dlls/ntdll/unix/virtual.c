@@ -134,6 +134,7 @@ struct file_view
 #define VPROT_SYSTEM           0x0200  /* system view (underlying mmap not under our control) */
 #define VPROT_PLACEHOLDER      0x0400
 #define VPROT_FREE_PLACEHOLDER 0x0800
+#define VPROT_JIT              0x1000  /* view lives in the JIT pool */
 
 /* Conversion from VPROT_* to Win32 flags */
 static const BYTE VIRTUAL_Win32Flags[16] =
@@ -189,6 +190,10 @@ static void *host_addr_space_limit;  /* top of the host virtual address space */
 static ULONG_PTR top_down_wow_offset;  /* offset for top-down randomization in wow64 */
 
 static struct file_view *arm64ec_view;
+
+#ifdef HAVE_JIT_POOL
+static char *jit_pool_base, *jit_pool_end;  /* MAP_JIT memory for writable and executable views */
+#endif
 
 ULONG_PTR user_space_wow_limit = 0;
 struct _KUSER_SHARED_DATA *user_shared_data = (void *)0x7ffe0000;
@@ -254,6 +259,7 @@ enum area_state
     AREA_RESERVED,  /* reserved, available for allocations */
     AREA_BLOCKED,   /* reserved, but blocked for allocations */
     AREA_ALLOCATED, /* reserved and allocated to a view */
+    AREA_JIT,       /* free part of the JIT pool, for writable and executable views only */
 };
 
 /* reserved area allocation ranges */
@@ -296,12 +302,90 @@ static inline BOOL is_write_exec_fault( const void *addr, BYTE vprot )
     return needs_force_exec( addr ) && (vprot & VPROT_READ); /* forced exec */
 }
 
+#ifdef HAVE_JIT_POOL
+static inline BOOL is_jit_pool( const void *addr )
+{
+    return (const char *)addr >= jit_pool_base && (const char *)addr < jit_pool_end;
+}
+
+/* An aliased pool is memory the host prepared for execution, whose executable
+ * view must never become writable (an iPadOS app): it is written through a
+ * writable alias at a constant offset, and only pages that are data for good
+ * take other protections. */
+static ptrdiff_t jit_pool_write_offset;
+
+static inline BOOL is_jit_pool_aliased( const void *addr )
+{
+    return jit_pool_write_offset && is_jit_pool( addr );
+}
+
+/* where memory at addr is written */
+static inline void *write_address( void *addr )
+{
+    return is_jit_pool_aliased( addr ) ? (char *)addr + jit_pool_write_offset : addr;
+}
+#else
+static inline BOOL is_jit_pool( const void *addr ) { return FALSE; }
+static inline BOOL is_jit_pool_aliased( const void *addr ) { return FALSE; }
+static inline void *write_address( void *addr ) { return addr; }
+#endif
+
+/* the protection the host accepts for memory at the given address */
+static inline int host_prot( const void *addr, int prot )
+{
+#ifdef HAVE_JIT_POOL
+    /* an aliased pool stays executable; a page there that loses that is data for good */
+    if (is_jit_pool_aliased( addr ))
+        return ((prot & PROT_EXEC) || prot == PROT_NONE) ? PROT_READ | PROT_EXEC : prot;
+    /* With an aliased pool, all code the host runs is there, and executable
+     * memory elsewhere holds 32-bit code, which the emulator only reads. It
+     * never becomes executable on the host: a page that has been executable
+     * cannot be made writable again on some hosts, which breaks relocating an
+     * image or patching code later. */
+    if (jit_pool_write_offset) return prot & ~PROT_EXEC;
+    /* Outside the JIT pool the kernel refuses memory that is writable and
+     * executable at once. Pages are filled while writable and run once they
+     * are protected read-execute, which is how images are loaded. */
+    if (!is_jit_pool( addr ) && (prot & PROT_WRITE) && (prot & PROT_EXEC)) prot &= ~PROT_EXEC;
+#endif
+    return prot;
+}
+
 /* mmap() anonymous memory at a fixed address */
 void *anon_mmap_fixed( void *start, size_t size, int prot, int flags )
 {
     assert( !((UINT_PTR)start & host_page_mask) );
     assert( !(size & host_page_mask) );
 
+#ifdef HAVE_JIT_POOL
+    if (is_jit_pool_aliased( start ))
+    {
+        /* a fresh mapping reads as zero */
+        memset( write_address( start ), 0, size );
+        if (mprotect( start, size, host_prot( start, prot )))
+            WARN( "cannot set protection %#x on JIT pool pages %p-%p\n", prot, start, (char *)start + size );
+        return start;
+    }
+    if (is_jit_pool( start ))
+    {
+        /* The pool stays mapped and its pages are recycled in place. Once a
+         * page has been writable and executable the kernel refuses to lower
+         * its protection again, so it is zeroed instead, which is what a
+         * fresh mapping would give. */
+        if (!mprotect( start, size, prot )) return start;
+        if (prot == PROT_NONE)
+        {
+            mprotect( start, size, PROT_READ | PROT_WRITE );
+            memset( start, 0, size );
+            madvise( start, size, MADV_FREE_REUSABLE );
+        }
+        else if (prot != (PROT_READ | PROT_WRITE | PROT_EXEC))
+            WARN( "cannot set protection %#x on JIT pool pages %p-%p, keeping them writable and executable\n",
+                  prot, start, (char *)start + size );
+        return start;
+    }
+    prot = host_prot( start, prot );
+#endif
     return mmap( start, size, prot, MAP_PRIVATE | MAP_ANON | MAP_FIXED | flags, -1, 0 );
 }
 
@@ -310,7 +394,7 @@ void *anon_mmap_alloc( size_t size, int prot )
 {
     assert( !(size & host_page_mask) );
 
-    return mmap( NULL, size, prot, MAP_PRIVATE | MAP_ANON, -1, 0 );
+    return mmap( NULL, size, host_prot( NULL, prot ), MAP_PRIVATE | MAP_ANON, -1, 0 );
 }
 
 static inline UINT_PTR make_mem_area( void *base, enum area_state state )
@@ -390,7 +474,7 @@ static void set_mem_area_state( void *addr, SIZE_T size, enum area_state state )
 
 static void dump_mem_areas(void)
 {
-    static const char *states[] = { "free", "reserved", "blocked", "allocated" };
+    static const char *states[] = { "free", "reserved", "blocked", "allocated", "jit" };
 
     TRACE_(mem_areas)( "%u memory areas:\n", mem_areas_count );
     for (UINT i = 0; i < mem_areas_count - 1; i++)
@@ -584,7 +668,7 @@ static void mem_area_remove_view( struct file_view *view )
         void *next_base = ROUND_ADDR( next->base, granularity_mask );
         if (next_base < end) end = next_base;
     }
-    if (base < end) set_mem_area_state( base, (char *)end - (char *)base, AREA_RESERVED );
+    if (base < end) set_mem_area_state( base, (char *)end - (char *)base, is_jit_pool( base ) ? AREA_JIT : AREA_RESERVED );
 }
 
 static void *anon_mmap_tryfixed( void *start, size_t size, int prot, int flags )
@@ -597,7 +681,7 @@ static void *anon_mmap_tryfixed( void *start, size_t size, int prot, int flags )
 #elif defined(__APPLE__)
     mach_vm_address_t result = (mach_vm_address_t)start;
     kern_return_t ret = mach_vm_map( mach_task_self(), &result, size, 0, VM_FLAGS_FIXED,
-                                     MEMORY_OBJECT_NULL, 0, 0, prot, VM_PROT_ALL, VM_INHERIT_COPY );
+                                     MEMORY_OBJECT_NULL, 0, 0, host_prot( start, prot ), VM_PROT_ALL, VM_INHERIT_COPY );
 
     if (!ret)
     {
@@ -1185,13 +1269,6 @@ static int get_unix_prot( BYTE vprot )
         if (vprot & VPROT_WRITECOPY) prot |= PROT_WRITE | PROT_READ;
         if (vprot & VPROT_EXEC) prot |= PROT_EXEC | PROT_READ;
         if (vprot & VPROT_WRITEWATCH) prot &= ~PROT_WRITE;
-#if defined(__APPLE__) && defined(__aarch64__)
-        /* The kernel refuses memory that is writable and executable at once.
-         * Pages are filled while writable and run once they are protected
-         * read-execute, which is how images are loaded; a program that needs
-         * both at the same time cannot get them from this host. */
-        if ((prot & PROT_WRITE) && (prot & PROT_EXEC)) prot &= ~PROT_EXEC;
-#endif
     }
     if (!prot) prot = PROT_NONE;
     return prot;
@@ -1742,6 +1819,17 @@ static NTSTATUS get_vprot_flags( DWORD protect, unsigned int *vprot, BOOL image 
  */
 static inline int mprotect_exec( void *base, size_t size, int unix_prot )
 {
+#ifdef HAVE_JIT_POOL
+    if (is_jit_pool_aliased( base )) return mprotect( base, size, host_prot( base, unix_prot ));
+    if (is_jit_pool( base ))
+    {
+        /* Pages that have been writable and executable keep that protection;
+         * the page tables carry what the program asked for. */
+        if (!mprotect( base, size, unix_prot ) || errno == EACCES) return 0;
+        return -1;
+    }
+    unix_prot = host_prot( base, unix_prot );
+#endif
     if (write_exec_disallowed && (unix_prot & PROT_WRITE))
         return mprotect( base, size, unix_prot & ~PROT_EXEC );
 
@@ -2039,6 +2127,53 @@ static void *alloc_reserved_area( void *limit_low, void *limit_high, size_t size
 }
 
 
+#ifdef HAVE_JIT_POOL
+/***********************************************************************
+ *           map_jit_area
+ *
+ * Try to map some space inside the free parts of the JIT pool.
+ * virtual_mutex must be held by caller.
+ */
+static void *map_jit_area( size_t size, int top_down, int unix_prot, size_t align_mask )
+{
+    void *start, *end, *ptr = NULL;
+    void *limit_low = (void *)ROUND_SIZE( 0, jit_pool_base, align_mask );
+    void *limit_high = jit_pool_end;
+    unsigned int area;
+
+    if (limit_low >= limit_high) return NULL;
+    if (top_down)
+    {
+        end = limit_high;
+        for (area = find_mem_area( (char *)end - 1 ); end > limit_low; end = mem_area_end( --area ))
+        {
+            end = min( end, mem_area_end( area ));
+            if (mem_area_state( area ) != AREA_JIT) continue;
+            start = ROUND_ADDR( (char *)max( limit_low, mem_area_base( area )) + align_mask, align_mask );
+            if (start >= end || (char *)end - (char *)start < size) continue;
+            ptr = ROUND_ADDR( (char *)end - size, align_mask );
+            break;
+        }
+    }
+    else
+    {
+        start = limit_low;
+        for (area = find_mem_area( start ); start < limit_high; start = mem_area_base( ++area ))
+        {
+            if (mem_area_state( area ) != AREA_JIT) continue;
+            start = ROUND_ADDR( (char *)start + align_mask, align_mask );
+            end = min( limit_high, mem_area_end( area ));
+            if (start >= end || (char *)end - (char *)start < size) continue;
+            ptr = start;
+            break;
+        }
+    }
+    if (ptr && anon_mmap_fixed( ptr, size, unix_prot, 0 ) != ptr) ptr = NULL;
+    return ptr;
+}
+#endif
+
+
 /***********************************************************************
  *           map_fixed_area
  *
@@ -2163,6 +2298,25 @@ static NTSTATUS map_view( struct file_view **view_ret, void *base, size_t size,
         if (limit_high && (void *)limit_high < end) end = (char *)limit_high + 1;
         if (top_down && limit_high == user_space_wow_limit) end = (char *)end - top_down_wow_offset;
 
+#ifdef HAVE_JIT_POOL
+        if (vprot & VPROT_JIT)
+        {
+            if ((ptr = map_jit_area( host_size, top_down, unix_prot, align_mask )))
+            {
+                TRACE( "got mem in JIT pool %p-%p\n", ptr, (char *)ptr + size );
+                goto done;
+            }
+            if (jit_pool_write_offset)
+            {
+                /* nothing else can execute on such a host */
+                ERR( "JIT pool %p-%p has no room for %p bytes\n", jit_pool_base, jit_pool_end, (void *)size );
+                return STATUS_NO_MEMORY;
+            }
+            WARN( "JIT pool %p-%p has no room for %p bytes; the memory will not execute\n",
+                  jit_pool_base, jit_pool_end, (void *)size );
+            vprot &= ~VPROT_JIT;
+        }
+#endif
         if ((ptr = alloc_reserved_area( start, end, host_size, top_down, unix_prot, align_mask )))
         {
             TRACE( "got mem in reserved area %p-%p\n", ptr, (char *)ptr + size );
@@ -2180,6 +2334,9 @@ static NTSTATUS map_view( struct file_view **view_ret, void *base, size_t size,
             TRACE( "got mem with anon mmap %p-%p\n", ptr, (char *)ptr + size );
         }
     }
+#ifdef HAVE_JIT_POOL
+done:
+#endif
     status = create_view( view_ret, ptr, size, vprot );
     if (status != STATUS_SUCCESS) unmap_area( ptr, size );
     return status;
@@ -2228,7 +2385,7 @@ static NTSTATUS map_file_into_view( struct file_view *view, int fd, size_t start
        and if alignment is correct */
     if ((!removable || (flags & MAP_SHARED)) && host_addr == map_addr && host_size == map_size)
     {
-        if (mmap( host_addr, host_size, prot, flags, fd, offset ) != MAP_FAILED)
+        if (mmap( host_addr, host_size, host_prot( host_addr, prot ), flags, fd, offset ) != MAP_FAILED)
             return STATUS_SUCCESS;
 
         switch (errno)
@@ -2260,6 +2417,11 @@ static NTSTATUS map_file_into_view( struct file_view *view, int fd, size_t start
         return STATUS_INVALID_PARAMETER;
     }
 
+    if (is_jit_pool_aliased( map_addr ))
+    {
+        pread( fd, write_address( map_addr ), size, offset );
+        return STATUS_SUCCESS;
+    }
     mprotect( map_addr, map_size, PROT_READ | PROT_WRITE );
     pread( fd, map_addr, size, offset );
     return STATUS_SUCCESS;
@@ -2916,6 +3078,7 @@ static NTSTATUS map_image_into_view( struct file_view *view, const UNICODE_STRIN
     struct stat st;
     char *header_end;
     char *ptr = view->base;
+    char *wptr = write_address( ptr );  /* where the image is written */
     SIZE_T header_size, header_map_size, total_size = view->size;
     SIZE_T align_mask = max( image_info->alignment - 1, page_mask );
     INT_PTR delta;
@@ -2927,14 +3090,16 @@ static NTSTATUS map_image_into_view( struct file_view *view, const UNICODE_STRIN
     fstat( fd, &st );
     header_size = min( image_info->header_size, st.st_size );
     header_map_size = min( image_info->header_map_size, ROUND_SIZE( 0, st.st_size, host_page_mask ));
-    if ((status = map_pe_header( view->base, header_size, header_map_size, fd, &removable )))
+    /* nothing is mapped over an aliased pool; the image is read in */
+    if (wptr != ptr) removable = TRUE;
+    if ((status = map_pe_header( wptr, header_size, header_map_size, fd, &removable )))
         return status;
 
     status = STATUS_INVALID_IMAGE_FORMAT;  /* generic error */
     dos = (IMAGE_DOS_HEADER *)ptr;
     nt = (IMAGE_NT_HEADERS *)(ptr + dos->e_lfanew);
     header_end = ptr + ROUND_SIZE( 0, header_size, align_mask );
-    memset( ptr + header_size, 0, header_end - (ptr + header_size) );
+    memset( wptr + header_size, 0, header_end - (ptr + header_size) );
     if ((char *)(nt + 1) > header_end) return status;
     sec = IMAGE_FIRST_SECTION( nt );
     if ((char *)(sec + nt->FileHeader.NumberOfSections) > header_end) return status;
@@ -3062,7 +3227,7 @@ static NTSTATUS map_image_into_view( struct file_view *view, const UNICODE_STRIN
             TRACE_(module)("clearing %p - %p\n",
                            ptr + sec[i].VirtualAddress + file_size,
                            ptr + sec[i].VirtualAddress + end );
-            memset( ptr + sec[i].VirtualAddress + file_size, 0, end - file_size );
+            memset( wptr + sec[i].VirtualAddress + file_size, 0, end - file_size );
         }
     }
 
@@ -3095,9 +3260,9 @@ static NTSTATUS map_image_into_view( struct file_view *view, const UNICODE_STRIN
                         (ULONG_PTR)image_info->base, (ULONG_PTR)image_info->map_addr, ptr );
 
         if (nt->OptionalHeader.Magic == IMAGE_NT_OPTIONAL_HDR64_MAGIC)
-            ((IMAGE_NT_HEADERS64 *)nt)->OptionalHeader.ImageBase = image_info->map_addr;
+            ((IMAGE_NT_HEADERS64 *)write_address( nt ))->OptionalHeader.ImageBase = image_info->map_addr;
         else
-            ((IMAGE_NT_HEADERS32 *)nt)->OptionalHeader.ImageBase = image_info->map_addr;
+            ((IMAGE_NT_HEADERS32 *)write_address( nt ))->OptionalHeader.ImageBase = image_info->map_addr;
 
         if ((dir = get_data_dir( nt, total_size, IMAGE_DIRECTORY_ENTRY_BASERELOC )))
         {
@@ -3105,7 +3270,7 @@ static NTSTATUS map_image_into_view( struct file_view *view, const UNICODE_STRIN
             IMAGE_BASE_RELOCATION *end = (IMAGE_BASE_RELOCATION *)((char *)rel + dir->Size);
 
             while (rel && rel < end - 1 && rel->SizeOfBlock && rel->VirtualAddress < total_size)
-                rel = process_relocation_block( ptr + rel->VirtualAddress, rel, delta );
+                rel = process_relocation_block( wptr + rel->VirtualAddress, rel, delta );
         }
     }
 
@@ -3217,6 +3382,19 @@ static NTSTATUS map_image_view( struct file_view **view_ret, struct pe_image_inf
 
     limit_low = max( limit_low, (ULONG_PTR)address_space_start );  /* make sure the DOS area remains free */
     if (!limit_high) limit_high = (ULONG_PTR)user_space_limit;
+
+#if defined(HAVE_JIT_POOL) && defined(__aarch64__)
+    /* Native code runs only from an aliased pool, wherever it lies. The image
+     * is relocated there and then, through the alias: relocating it later
+     * would make its pages writable, and they would never execute again. */
+    if (jit_pool_write_offset && image_info->machine == IMAGE_FILE_MACHINE_ARM64)
+    {
+        status = map_view( view_ret, NULL, size, alloc_type & MEM_TOP_DOWN, vprot | VPROT_JIT,
+                           0, 0, granularity_mask );
+        if (!status) image_info->map_addr = wine_server_client_ptr( (*view_ret)->base );
+        return status;
+    }
+#endif
 
     /* first try the specified base */
 
@@ -3495,6 +3673,151 @@ done:
 }
 
 
+#ifdef HAVE_JIT_POOL
+/***********************************************************************
+ *           jit_pool_init
+ *
+ * Reserve the MAP_JIT memory that writable and executable views come from.
+ * WINEJITPOOL gives its size in megabytes, or as start-end the bounds of a
+ * region the host has already mapped for that purpose, or as start-end@alias
+ * such a region together with the address it is written at.
+ */
+static void jit_pool_init(void)
+{
+    const char *env = getenv( "WINEJITPOOL" );
+    unsigned long start, end, alias;
+    size_t size = 0x100000000;  /* 4 GB */
+    char *area_start, *area_end;
+    void *ptr;
+
+    if (env && sscanf( env, "%lx-%lx@%lx", &start, &end, &alias ) == 3)
+    {
+        /* memory the host prepared, and its writable alias */
+        if ((start | end | alias) & host_page_mask || end <= start ||
+            is_beyond_limit( (void *)start, end - start, user_space_limit ))
+        {
+            ERR( "invalid JIT pool %s\n", env );
+            return;
+        }
+        jit_pool_base = (char *)start;
+        jit_pool_end = (char *)end;
+        jit_pool_write_offset = alias - start;
+        TRACE( "using the host's JIT pool %p-%p written at %p\n", jit_pool_base, jit_pool_end, (void *)alias );
+    }
+    else if (env && !strncmp( env, "dual:", 5 ))
+    {
+        /* such a pool made here, for trying on a host that does not need one */
+        mach_vm_address_t alias_address = 0;
+        vm_prot_t cur, max;
+
+        size = (size_t)strtoul( env + 5, NULL, 0 ) << 20;
+        if (!size || (ptr = mmap( NULL, size, PROT_READ | PROT_EXEC, MAP_PRIVATE | MAP_ANON, -1, 0 )) == MAP_FAILED)
+        {
+            ERR( "cannot map a JIT pool of %p bytes\n", (void *)size );
+            return;
+        }
+        if (mach_vm_remap( mach_task_self(), &alias_address, size, 0, VM_FLAGS_ANYWHERE, mach_task_self(),
+                           (mach_vm_address_t)ptr, FALSE, &cur, &max, VM_INHERIT_NONE ) ||
+            mprotect( (void *)alias_address, size, PROT_READ | PROT_WRITE ))
+        {
+            ERR( "cannot alias the JIT pool\n" );
+            munmap( ptr, size );
+            return;
+        }
+        jit_pool_base = ptr;
+        jit_pool_end = (char *)ptr + size;
+        jit_pool_write_offset = (char *)alias_address - (char *)ptr;
+        TRACE( "JIT pool %p-%p written at %p\n", jit_pool_base, jit_pool_end, (void *)alias_address );
+    }
+    else if (env && sscanf( env, "%lx-%lx", &start, &end ) == 2)
+    {
+        jit_pool_base = ROUND_ADDR( start + host_page_mask, host_page_mask );
+        jit_pool_end = ROUND_ADDR( end, host_page_mask );
+        if (jit_pool_end <= jit_pool_base || is_beyond_limit( jit_pool_base, jit_pool_end - jit_pool_base, user_space_limit ))
+        {
+            ERR( "invalid JIT pool %s\n", env );
+            jit_pool_base = jit_pool_end = NULL;
+            return;
+        }
+        TRACE( "using the host's JIT pool %p-%p\n", jit_pool_base, jit_pool_end );
+    }
+    else
+    {
+        if (env) size = (size_t)strtoul( env, NULL, 0 ) << 20;
+        if (!size) return;
+        ptr = mmap( NULL, size, PROT_NONE, MAP_PRIVATE | MAP_ANON | MAP_JIT, -1, 0 );
+        if (ptr == MAP_FAILED)
+        {
+            ERR( "cannot map a JIT pool of %p bytes: %s; nothing will execute what it writes\n",
+                 (void *)size, strerror(errno) );
+            return;
+        }
+        if (is_beyond_limit( ptr, size, user_space_limit ))
+        {
+            ERR( "JIT pool %p-%p lies beyond the user space limit %p\n", ptr, (char *)ptr + size, user_space_limit );
+            munmap( ptr, size );
+            return;
+        }
+        jit_pool_base = ptr;
+        jit_pool_end = (char *)ptr + size;
+        TRACE( "JIT pool %p-%p\n", jit_pool_base, jit_pool_end );
+    }
+
+    /* The area table works in 64k blocks: the blocks that lie wholly inside
+     * the pool are handed out from it, and nothing else is placed in a block
+     * that the pool only touches. */
+    area_start = (char *)ROUND_SIZE( 0, jit_pool_base, granularity_mask );
+    area_end = ROUND_ADDR( jit_pool_end, granularity_mask );
+    if (ROUND_ADDR( jit_pool_base, granularity_mask ) != (void *)area_start)
+        set_mem_area_state( ROUND_ADDR( jit_pool_base, granularity_mask ), granularity_mask + 1, AREA_BLOCKED );
+    if (area_end != jit_pool_end) set_mem_area_state( area_end, granularity_mask + 1, AREA_BLOCKED );
+    if (area_start < area_end) set_mem_area_state( area_start, area_end - area_start, AREA_JIT );
+    else ERR( "JIT pool %p-%p is too small to use\n", jit_pool_base, jit_pool_end );
+}
+
+
+/***********************************************************************
+ *           virtual_handle_jit_fault
+ *
+ * Handle a fault on a page of the JIT pool that is writable and executable.
+ * Each thread sees such pages as either writable or executable and starts
+ * out with them executable. A write fault switches the thread to writable
+ * here; an execute fault needs the switch back, which cannot happen inside
+ * a signal handler, so the caller arranges it.
+ * Returns 0 for a fault that is not the pool's, 1 for one that was handled,
+ * 2 for one that needs the thread switched back to executable.
+ */
+int virtual_handle_jit_fault( struct thread_data *data, ULONG_PTR err, void *addr )
+{
+    char *page = ROUND_ADDR( addr, host_page_mask );
+    BYTE vprot;
+    int ret = 0;
+
+    if (!is_jit_pool( page )) return 0;
+    if (jit_pool_write_offset)
+    {
+        /* nothing makes these pages writable; writes go through the alias */
+        if (err == EXCEPTION_WRITE_FAULT) ERR( "write to the executable view of the JIT pool at %p\n", addr );
+        return 0;
+    }
+    mutex_lock( &virtual_mutex );  /* no need for signal masking inside signal handler */
+    vprot = get_host_page_vprot( page );
+    if (is_vprot_exec_write( vprot ) && (vprot & VPROT_COMMITTED) && !(vprot & VPROT_GUARD))
+    {
+        if (err == EXCEPTION_WRITE_FAULT && !data->jit_writable)
+        {
+            pthread_jit_write_protect_np( 0 );
+            data->jit_writable = 1;
+            ret = 1;
+        }
+        else if (err == EXCEPTION_EXECUTE_FAULT && data->jit_writable) ret = 2;
+    }
+    mutex_unlock( &virtual_mutex );
+    return ret;
+}
+#endif
+
+
 /***********************************************************************
  *           virtual_init
  */
@@ -3568,6 +3891,9 @@ void virtual_init(void)
 
     if (high_range.start > host_addr_space_limit)
         high_range.start = high_range.end = ROUND_ADDR( host_addr_space_limit, limit_4g - 1 );
+#ifdef HAVE_JIT_POOL
+    jit_pool_init();
+#endif
 
 #ifdef _WIN64
     pages_vprot_size = ((size_t)host_addr_space_limit >> page_shift >> pages_vprot_shift) + 1;
@@ -5130,6 +5456,17 @@ static NTSTATUS allocate_virtual_memory( void **ret, SIZE_T *size_ptr, ULONG typ
             if (type & MEM_WRITE_WATCH) vprot |= VPROT_WRITEWATCH;
             if (type & MEM_RESERVE_PLACEHOLDER) vprot |= VPROT_PLACEHOLDER | VPROT_FREE_PLACEHOLDER;
             if (protect & PAGE_NOCACHE) vprot |= SEC_NOCACHE;
+#ifdef HAVE_JIT_POOL
+            /* Writable and executable memory that native code will run comes
+             * from the JIT pool: in an ARM64EC process that is memory marked
+             * as EC code, elsewhere all of it. What emulated code asks for
+             * stays ordinary memory, since the emulator never runs it. */
+            if (is_vprot_exec_write( vprot ) && jit_pool_base && !base &&
+                (!arm64ec_view || (attributes & MEM_EXTENDED_PARAMETER_EC_CODE)) &&
+                !(limit_low && (char *)limit_low >= jit_pool_end) &&
+                !(limit_high && (char *)limit_high < jit_pool_end))
+                vprot |= VPROT_JIT;
+#endif
 
             if (vprot & VPROT_WRITECOPY) status = STATUS_INVALID_PAGE_PROTECTION;
             else if (is_dos_memory) status = allocate_dos_memory( &view, vprot );
@@ -6245,6 +6582,17 @@ NTSTATUS WINAPI NtQueryVirtualMemory( HANDLE process, LPCVOID addr,
                 if (!dlclose( (void *)(UINT_PTR)*handle )) return STATUS_SUCCESS;
             }
             return STATUS_INVALID_HANDLE;
+
+        case MemoryWineJitWriteOffset:
+            if (len != sizeof(ULONG_PTR)) return STATUS_INFO_LENGTH_MISMATCH;
+            if (process != NtCurrentProcess()) return STATUS_NOT_SUPPORTED;
+#ifdef HAVE_JIT_POOL
+            *(ULONG_PTR *)buffer = jit_pool_write_offset;
+#else
+            *(ULONG_PTR *)buffer = 0;
+#endif
+            if (res_len) *res_len = sizeof(ULONG_PTR);
+            return STATUS_SUCCESS;
 
         case MemoryFexStatsShm:
 #if defined(linux) && defined(__aarch64__)
