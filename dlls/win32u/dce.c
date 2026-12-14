@@ -251,9 +251,10 @@ static void remote_surface_destroy( struct window_surface *window_surface )
 
 static const struct window_surface_funcs remote_surface_funcs =
 {
-    remote_surface_set_clip,
-    remote_surface_flush,
-    remote_surface_destroy
+    .size = sizeof(struct remote_surface),
+    .set_clip = remote_surface_set_clip,
+    .flush = remote_surface_flush,
+    .destroy = remote_surface_destroy
 };
 
 /* the surface to draw into a top-level window of another process; top_rect is its screen rectangle */
@@ -299,7 +300,7 @@ static struct window_surface *get_remote_window_surface( HWND hwnd, const RECT *
     info->bmiHeader.biSizeImage   = get_dib_image_size( info );
     info->bmiHeader.biCompression = BI_RGB;
 
-    if (!(window_surface = window_surface_create( sizeof(*surface), &remote_surface_funcs, hwnd, &surface_rect, info, 0 )))
+    if (!(window_surface = window_surface_create( &remote_surface_funcs, hwnd, &surface_rect, info, 0 )))
         goto done;
     surface = get_remote_surface( window_surface );
     surface->serial = ++remote_surface_serial;
