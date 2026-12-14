@@ -87,8 +87,14 @@ static void init_reserved_areas(void)
     for (i = 0; wine_main_preload_info[i].size != 0; i++)
     {
         /* Match how the preloader maps reserved areas: */
-        mmap(wine_main_preload_info[i].addr, wine_main_preload_info[i].size, PROT_NONE,
-             MAP_FIXED | MAP_NORESERVE | MAP_PRIVATE | MAP_ANON, -1, 0);
+        if (mmap(wine_main_preload_info[i].addr, wine_main_preload_info[i].size, PROT_NONE,
+                 MAP_FIXED | MAP_NORESERVE | MAP_PRIVATE | MAP_ANON, -1, 0) == MAP_FAILED)
+        {
+            /* Tolkara: the page zero cannot be mapped over without the
+             * cross-architecture entitlement; nothing is reserved then */
+            wine_main_preload_info[i].size = 0;
+            break;
+        }
     }
 }
 

@@ -462,7 +462,8 @@ static void preloader_exec( char **argv )
 #endif
     execv( argv[0], argv );
     free( argv[0] );
-#elif defined(__APPLE__) && defined(__aarch64__)
+#elif defined(__APPLE__) && defined(__aarch64__) && defined(WINE_CROSS_ARCHITECTURE_SUPPORT)
+    /* Tolkara: 4k pages come with the cross-architecture entitlement, which this fork runs without */
     posix_spawnattr_t attr;
     posix_spawnattr_init( &attr );
     posix_spawnattr_setflags( &attr, POSIX_SPAWN_SETEXEC );

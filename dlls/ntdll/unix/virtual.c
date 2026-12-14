@@ -4056,7 +4056,7 @@ void virtual_init(void)
     wow64_window_init();  /* before the holes around it are reserved for everything else */
 #endif
 
-    if (preload_info) for (int i = 0; preload_info[i].size; i++)
+    if (preload_info && preload_info[0].size) for (int i = 0; preload_info[i].size; i++)
     {
         void *addr = preload_info[i].addr;
         size_t size = preload_info[i].size;
