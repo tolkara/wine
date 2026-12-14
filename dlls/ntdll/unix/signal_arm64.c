@@ -909,6 +909,46 @@ static void setup_raise_exception( struct thread_data *data, ucontext_t *sigcont
 }
 
 
+#ifdef HAVE_JIT_POOL
+/***********************************************************************
+ *           jit_exec_resume
+ *
+ * Switch the thread's JIT pool pages back from writable to executable.
+ * A signal handler runs with them executable, and after it returns they
+ * are writable again if they were so before the signal; the switch has
+ * to happen in the thread itself. The handler parks the full register
+ * state on the stack and points the thread here, and the trap at the end
+ * brings it back to the handler, which restores the state.
+ */
+extern void jit_exec_resume(void);
+__ASM_GLOBAL_FUNC( jit_exec_resume,
+                   "mov w0, #1\n\t"
+                   "bl " __ASM_NAME("pthread_jit_write_protect_np") "\n\t"
+                   "brk #0xf005" )
+#define JIT_EXEC_RESUME_TRAP ((ULONG_PTR)jit_exec_resume + 8)  /* the brk instruction */
+
+static void setup_jit_exec_resume( struct thread_data *data, ucontext_t *sigcontext )
+{
+    EXCEPTION_RECORD rec = { 0 };
+    mcontext_t saved;
+
+    rec.ExceptionAddress = (void *)PC_sig(sigcontext);
+    saved = virtual_setup_exception( data, (void *)(SP_sig(sigcontext) & ~15), (sizeof(*saved) + 15) & ~15, &rec );
+    *saved = *sigcontext->uc_mcontext;
+    SP_sig(sigcontext) = (ULONG_PTR)saved;
+    PC_sig(sigcontext) = (ULONG_PTR)jit_exec_resume;
+}
+
+static BOOL handle_jit_exec_resume_trap( struct thread_data *data, ucontext_t *sigcontext )
+{
+    if (PC_sig(sigcontext) != JIT_EXEC_RESUME_TRAP) return FALSE;
+    *sigcontext->uc_mcontext = *(mcontext_t)SP_sig(sigcontext);
+    data->jit_writable = 0;
+    return TRUE;
+}
+#endif
+
+
 /***********************************************************************
  *           call_user_apc_dispatcher
  */
@@ -1284,6 +1324,18 @@ static void segv_handler( int signal, siginfo_t *siginfo, void *_sigcontext )
     rec.ExceptionInformation[1] = (ULONG_PTR)siginfo->si_addr;
     rec.NumberParameters = 2;
 
+#ifdef HAVE_JIT_POOL
+    switch (virtual_handle_jit_fault( data, rec.ExceptionInformation[0], siginfo->si_addr ))
+    {
+    case 1:
+        leave_handler( data, sigcontext );
+        return;
+    case 2:
+        setup_jit_exec_resume( data, sigcontext );
+        leave_handler( data, sigcontext );
+        return;
+    }
+#endif
     if (!virtual_handle_fault( data, &rec, (void *)SP_sig(sigcontext) ))
     {
         leave_handler( data, sigcontext );
@@ -1343,6 +1395,13 @@ static void trap_handler( int signal, siginfo_t *siginfo, void *_sigcontext )
                              .ExceptionAddress = (void *)PC_sig(sigcontext) };
     DWORD64 esr = 0;
 
+#ifdef HAVE_JIT_POOL
+    if (handle_jit_exec_resume_trap( data, sigcontext ))
+    {
+        leave_handler( data, sigcontext );
+        return;
+    }
+#endif
     save_context( &context, sigcontext );
 
 #ifdef linux
